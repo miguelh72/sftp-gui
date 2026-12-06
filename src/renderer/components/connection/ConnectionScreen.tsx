@@ -2,10 +2,13 @@ import { useState, useEffect } from 'react'
 import { motion } from 'framer-motion'
 import { Monitor, AlertCircle, Loader2, Terminal, Settings } from 'lucide-react'
 import { SettingsModal } from '../ui/SettingsModal'
+import { ConfirmDialog } from '../ui/ConfirmDialog'
+import { PassphraseNotice } from '../ui/PassphraseNotice'
 import { HostList } from './HostList'
 import { ConnectionForm } from './ConnectionForm'
 import { HostKeyDialog } from './HostKeyDialog'
-import type { HostInfo, ConnectionConfig, SftpInfo } from '../../types'
+import { api } from '../../lib/api'
+import type { HostInfo, ConnectionConfig, SftpInfo, PassphraseWindowState } from '../../types'
 
 interface Props {
   hosts: HostInfo[]
@@ -18,6 +21,10 @@ interface Props {
   onClearError: () => void
   /** Settings were saved: the sftp in use may have changed */
   onSettingsSaved: () => void
+  /** A host was hidden or unhidden: reload the list */
+  onHostsChanged: () => void
+  /** A passphrase window is open, for these keys */
+  passphraseWindow: PassphraseWindowState | null
 }
 
 export function ConnectionScreen({
@@ -29,11 +36,29 @@ export function ConnectionScreen({
   onConnect,
   onRespondHostKey,
   onClearError,
-  onSettingsSaved
+  onSettingsSaved,
+  onHostsChanged,
+  passphraseWindow
 }: Props) {
   const [search, setSearch] = useState('')
   const [selectedHost, setSelectedHost] = useState<HostInfo | null>(null)
   const [showSettings, setShowSettings] = useState(false)
+  const [hostToHide, setHostToHide] = useState<HostInfo | null>(null)
+  const [hideError, setHideError] = useState<string | null>(null)
+
+  const confirmHide = async (): Promise<void> => {
+    const h = hostToHide
+    setHostToHide(null)
+    if (!h) return
+    try {
+      await api.hideHost({ source: h.source === 'ssh-config' ? 'ssh-config' : 'known-hosts', name: h.name, hostname: h.hostname, port: h.port })
+      setHideError(null)
+      if (selectedHost && selectedHost.name === h.name && selectedHost.source === h.source) setSelectedHost(null)
+      onHostsChanged()
+    } catch (err) {
+      setHideError(`Could not hide ${h.name}: ${String(err).replace(/^Error: Error invoking remote method '[^']*': (Error: )?/, '')}`)
+    }
+  }
 
   const filteredHosts = hosts.filter(h =>
     h.name.toLowerCase().includes(search.toLowerCase()) ||
@@ -88,6 +113,9 @@ export function ConnectionScreen({
           </motion.div>
         )}
 
+        {/* A passphrase window is open: say where to type */}
+        {passphraseWindow && <PassphraseNotice state={passphraseWindow} />}
+
         {/* Host Key Dialog */}
         {hostKeyPrompt && (
           <HostKeyDialog
@@ -112,8 +140,10 @@ export function ConnectionScreen({
             hosts={filteredHosts}
             selectedHost={selectedHost}
             onSelect={setSelectedHost}
+            onHide={setHostToHide}
           />
         )}
+        {hideError && <p className="text-xs text-red-400">{hideError}</p>}
 
         {/* Connection Form */}
         <ConnectionForm
@@ -123,7 +153,26 @@ export function ConnectionScreen({
           onConnect={onConnect}
         />
       </motion.div>
-      <SettingsModal open={showSettings} onClose={() => setShowSettings(false)} onSaved={onSettingsSaved} />
+      <SettingsModal
+        open={showSettings}
+        onClose={() => setShowSettings(false)}
+        onSaved={onSettingsSaved}
+        onHostsChanged={onHostsChanged}
+      />
+      <ConfirmDialog
+        open={!!hostToHide}
+        title="Hide host"
+        message={
+          hostToHide
+            ? `Hide ${hostToHide.name} from this list? Nothing is deleted: ${
+                hostToHide.source === 'ssh-config' ? '~/.ssh/config' : '~/.ssh/known_hosts (and its trusted host key)'
+              } stays as it is. Unhide it in Settings, or connect to it by typing its name.`
+            : ''
+        }
+        confirmLabel="Hide"
+        onConfirm={() => void confirmHide()}
+        onCancel={() => setHostToHide(null)}
+      />
     </div>
   )
 }

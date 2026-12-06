@@ -6,6 +6,7 @@ import { ToastContainer } from './components/ui/ToastContainer'
 import { ConfirmDialog } from './components/ui/ConfirmDialog'
 import { OverwriteDialog } from './components/ui/OverwriteDialog'
 import { FailedFilesModal } from './components/transfers/FailedFilesModal'
+import { PassphraseNotice } from './components/ui/PassphraseNotice'
 import { useSftp } from './hooks/use-sftp'
 import { useLocalFs } from './hooks/use-local-fs'
 import { useTransfers } from './hooks/use-transfers'
@@ -365,6 +366,8 @@ export default function App() {
           onRespondHostKey={sftp.respondHostKey}
           onClearError={() => {}}
           onSettingsSaved={sftp.refreshSftpInfo}
+          onHostsChanged={sftp.refreshHosts}
+          passphraseWindow={sftp.passphraseWindow}
         />
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
       </>
@@ -445,6 +448,13 @@ export default function App() {
         onRetry={handleRetryFailed}
         onClose={() => setFailureModalTransfer(null)}
       />
+
+      {/* A reconnect can need the key's passphrase too */}
+      {sftp.passphraseWindow && (
+        <div className="fixed left-1/2 top-4 z-50 w-full max-w-xl -translate-x-1/2 px-4">
+          <PassphraseNotice state={sftp.passphraseWindow} />
+        </div>
+      )}
 
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />
     </>

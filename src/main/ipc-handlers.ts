@@ -1,9 +1,23 @@
 import { ipcMain, BrowserWindow, dialog } from 'electron'
 import { homedir } from 'os'
 import { SftpSession } from './sftp/session'
-import { getAllHosts } from './sftp/ssh-config-reader'
+import { visibleHosts, unhideAfterConnect } from './host-list'
+import { hostKeyInfo, validateKeyFile, keyForConnect } from './sftp/keys'
+import { passphraseEvents, clearDeclined, type PassphraseWindowState } from './sftp/agent'
 import { locateSftp, checkOpenSshFolder } from './sftp/binary-finder'
-import { loadConfig, setRememberedUser, getRememberedUser, getSettings, setSettings } from './config-store'
+import {
+  loadConfig,
+  setRememberedUser,
+  getRememberedUser,
+  getSettings,
+  setSettings,
+  getHostKey,
+  setHostKey,
+  getHiddenHosts,
+  hideHost,
+  unhideHosts,
+  hiddenHostId
+} from './config-store'
 import { listLocalDirectory, listDrives, deleteLocalEntry, findLocalFiles, localExists } from './local-fs'
 import { join } from 'path'
 import { TransferManager } from './transfers/transfer-manager'
@@ -11,13 +25,17 @@ import * as z from 'zod'
 import {
   safePathSchema,
   connectionConfigSchema,
+  keyQuerySchema,
+  keyPathSchema,
+  hostSchema,
+  hiddenHostSchema,
   appSettingsSchema,
   directionSchema,
   conflictBatchInputSchema,
   skipFilesSchema,
   errorLogContentSchema
 } from './schemas'
-import type { TransferProgress } from './sftp/types'
+import type { TransferProgress, ConnectionConfig } from './sftp/types'
 
 /** Convert ZodError to a plain Error with a human-readable message. */
 function formatZodError(err: z.ZodError): Error {
@@ -66,10 +84,42 @@ async function endConnection(): Promise<void> {
 }
 
 export function registerIpcHandlers(): void {
+  // A passphrase window opened or closed: the renderer shows a notice naming the key (paths and state only)
+  passphraseEvents.on('state', (state: PassphraseWindowState) => {
+    sendToRenderer('passphrase-window', state)
+  })
+
   // --- Connection ---
 
   ipcMain.handle('get-hosts', () => {
-    return getAllHosts()
+    return visibleHosts()
+  })
+
+  // Hiding a row only records it in config.json: ~/.ssh/config and known_hosts (trusted host keys) are never edited
+  ipcMain.handle('hide-host', (_e, raw: unknown) => {
+    hideHost(parseOrThrow(hiddenHostSchema, raw))
+  })
+
+  ipcMain.handle('unhide-host', (_e, raw: unknown) => {
+    unhideHosts([hiddenHostId(parseOrThrow(hiddenHostSchema, raw))])
+  })
+
+  ipcMain.handle('get-hidden-hosts', () => {
+    return getHiddenHosts()
+  })
+
+  // The key the connection screen shows for a target, the usable keys in ~/.ssh, and the one chosen for it
+  ipcMain.handle('get-host-key-info', async (_e, raw: unknown) => {
+    const query = parseOrThrow(keyQuerySchema, raw)
+    const sftpPath = locateSftp(getSettings().opensshDir).path
+    return hostKeyInfo(sftpPath, query, getHostKey(query.host))
+  })
+
+  ipcMain.handle('set-host-key', async (_e, rawHost: unknown, rawKey: unknown) => {
+    const host = parseOrThrow(hostSchema, rawHost)
+    const key = parseOrThrow(keyPathSchema, rawKey)
+    const sftpPath = locateSftp(getSettings().opensshDir).path
+    setHostKey(host, key === null ? null : await validateKeyFile(sftpPath, key))
   })
 
   ipcMain.handle('get-sftp-info', () => {
@@ -86,10 +136,16 @@ export function registerIpcHandlers(): void {
   })
 
   ipcMain.handle('connect', async (_e, rawConfig: unknown) => {
-    const config = parseOrThrow(connectionConfigSchema, rawConfig)
+    const request = parseOrThrow(connectionConfigSchema, rawConfig)
 
     // An OpenSSH folder set in Settings that cannot be used is an error here, never a silent fallback
     const sftpPath = locateSftp(getSettings().opensshDir).path
+    // Main is the authority on the key: the one saved for this target, checked again now (still a key, inside
+    // ~/.ssh); every session then offers it first
+    const identityFile = await keyForConnect(sftpPath, request.host, getHostKey(request.host))
+    const config: ConnectionConfig = { ...request, identityFile }
+    // A connect the user starts asks again for a key whose passphrase window was closed before
+    clearDeclined()
 
     await endConnection()
 
@@ -113,6 +169,8 @@ export function registerIpcHandlers(): void {
     await current.connect(config)
     if (session !== current) throw new Error('Connection replaced')
     setRememberedUser(config.host, config.username)
+    // A hidden row for this machine comes back once it has been connected to (typed in by hand)
+    if (unhideAfterConnect(config.host, config.port).length > 0) sendToRenderer('hosts-changed')
 
     const settings = getSettings()
     transferManager = new TransferManager(current, config, settings.maxConcurrentTransfers, settings.cancelCleanup)

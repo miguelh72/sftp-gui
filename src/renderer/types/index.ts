@@ -26,10 +26,15 @@ export interface HostInfo {
 }
 
 export interface ConnectionConfig {
+  /** A hostname, an IP, or a ~/.ssh/config Host alias */
   host: string
-  port: number
+  /** null: the port is not passed, so ~/.ssh/config's Port (or 22) applies */
+  port: number | null
   username: string
+  // No key here: main applies the key saved for the host (set-host-key) at connect
 }
+
+export type { KeyInfo, HostKeyInfo, OfferedKey, HiddenHost, PassphraseWindowState } from '../../main/sftp/types'
 
 export interface FailedFile {
   name: string

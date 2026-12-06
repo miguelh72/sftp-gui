@@ -1,5 +1,14 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { ConnectionConfig, HostInfo, RemoteFileEntry, TransferProgress, SftpSource } from '../main/sftp/types'
+import type {
+  ConnectionRequest,
+  HostInfo,
+  RemoteFileEntry,
+  TransferProgress,
+  SftpSource,
+  HiddenHost,
+  HostKeyInfo,
+  PassphraseWindowState
+} from '../main/sftp/types'
 import type { LocalFileEntry } from '../main/local-fs'
 import type { AppSettings } from '../main/schemas'
 
@@ -14,7 +23,13 @@ const api = {
   }> => ipcRenderer.invoke('get-sftp-info'),
   getRememberedUser: (host: string): Promise<string | undefined> =>
     ipcRenderer.invoke('get-remembered-user', host),
-  connect: (config: ConnectionConfig): Promise<{ connected: boolean; cwd: string }> =>
+  hideHost: (host: HiddenHost): Promise<void> => ipcRenderer.invoke('hide-host', host),
+  unhideHost: (host: HiddenHost): Promise<void> => ipcRenderer.invoke('unhide-host', host),
+  getHiddenHosts: (): Promise<HiddenHost[]> => ipcRenderer.invoke('get-hidden-hosts'),
+  getHostKeyInfo: (query: { host: string; port: number | null; username: string | null }): Promise<HostKeyInfo> =>
+    ipcRenderer.invoke('get-host-key-info', query),
+  setHostKey: (host: string, keyPath: string | null): Promise<void> => ipcRenderer.invoke('set-host-key', host, keyPath),
+  connect: (config: ConnectionRequest): Promise<{ connected: boolean; cwd: string }> =>
     ipcRenderer.invoke('connect', config),
   respondHostKey: (accept: boolean): Promise<void> =>
     ipcRenderer.invoke('respond-host-key', accept),
@@ -76,6 +91,18 @@ const api = {
     const handler = (_e: Electron.IpcRendererEvent, info: { active: number; max: number }) => cb(info)
     ipcRenderer.on('transfer-session-info', handler)
     return () => ipcRenderer.removeListener('transfer-session-info', handler)
+  },
+  // A passphrase window opened or closed (key paths and state only)
+  onPassphraseWindow: (cb: (state: PassphraseWindowState) => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, state: PassphraseWindowState) => cb(state)
+    ipcRenderer.on('passphrase-window', handler)
+    return () => ipcRenderer.removeListener('passphrase-window', handler)
+  },
+  // Hidden hosts changed in main (a hidden machine was connected to, so its row is back)
+  onHostsChanged: (cb: () => void) => {
+    const handler = (): void => cb()
+    ipcRenderer.on('hosts-changed', handler)
+    return () => ipcRenderer.removeListener('hosts-changed', handler)
   }
 }
 

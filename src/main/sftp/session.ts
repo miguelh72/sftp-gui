@@ -5,6 +5,8 @@ import stripAnsi from 'strip-ansi'
 import { dirname } from 'path'
 import { authEnv } from './agent'
 import { runsOwnAgent } from './binary-finder'
+import { sshOptions } from './ssh-tools'
+import { HOST_RE } from '../schemas'
 import {
   detectHostKeyPrompt,
   detectAuthPrompt,
@@ -70,7 +72,8 @@ export class SftpSession extends EventEmitter {
     return this.binaryPath
   }
 
-  private static readonly SAFE_HOST = /^[a-zA-Z0-9._\-:[\]]+$/
+  // No leading '-', no whitespace or shell metacharacters (schemas.ts HOST_RE)
+  private static readonly SAFE_HOST = HOST_RE
   // No leading '-': sftp would read `-x@host` as an option
   private static readonly SAFE_USER = /^[a-zA-Z0-9._][a-zA-Z0-9._\-]*$/
 
@@ -86,7 +89,7 @@ export class SftpSession extends EventEmitter {
     if (!SftpSession.SAFE_USER.test(config.username)) {
       throw new Error('Invalid username: contains disallowed characters')
     }
-    if (config.port < 1 || config.port > 65535) {
+    if (config.port !== null && (config.port < 1 || config.port > 65535)) {
       throw new Error('Invalid port number')
     }
 
@@ -107,10 +110,15 @@ export class SftpSession extends EventEmitter {
     // Killed, aborted or reconnected while the passphrase window was open: this attempt must not start sftp
     if (attempt !== this.connectAttempt) throw new Error('Connection cancelled')
 
+    // config.host may be a ~/.ssh/config alias: ssh then applies that Host block (HostName, IdentityFile, ...).
+    // A port is passed only when the user set one; otherwise the config's Port (or 22) applies.
     const args: string[] = []
-    if (config.port !== 22) {
+    if (config.port !== null) {
       args.push('-P', String(config.port))
     }
+    // RemoteCommand=none / RequestTTY=no (a Host block's RemoteCommand would stop the sftp subsystem), and a key
+    // chosen on the connection screen, offered first in every session (the block's IdentityFiles follow it)
+    args.push(...sshOptions(config.identityFile))
     args.push(`${config.username}@${config.host}`)
 
     return new Promise<void>((resolve, reject) => {

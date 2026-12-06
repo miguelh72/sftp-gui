@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { api } from '../lib/api'
-import type { RemoteFileEntry, HostInfo, ConnectionConfig, SftpInfo } from '../types'
+import type { RemoteFileEntry, HostInfo, ConnectionConfig, SftpInfo, PassphraseWindowState } from '../types'
 
 export function useSftp() {
   const [connected, setConnected] = useState(false)
@@ -19,8 +19,15 @@ export function useSftp() {
   const pollingRef = useRef(false)
   const intentionalDisconnectRef = useRef(false)
 
+  // A passphrase window is open (Git's dialog or the console window): the keys it is for, for an in-app notice
+  const [passphraseWindow, setPassphraseWindow] = useState<PassphraseWindowState | null>(null)
+
   const refreshSftpInfo = useCallback(() => {
     api.getSftpInfo().then(setSftpInfo)
+  }, [])
+
+  const refreshHosts = useCallback(() => {
+    api.getHosts().then(setHosts)
   }, [])
 
   useEffect(() => {
@@ -30,6 +37,8 @@ export function useSftp() {
     const unsubHostKey = api.onHostKeyPrompt((prompt) => {
       setHostKeyPrompt(prompt)
     })
+    const unsubPassphrase = api.onPassphraseWindow((state) => setPassphraseWindow(state.open ? state : null))
+    const unsubHosts = api.onHostsChanged(() => api.getHosts().then(setHosts))
 
     const unsubDisconnect = api.onDisconnected(() => {
       const wasIntentional = intentionalDisconnectRef.current
@@ -47,6 +56,8 @@ export function useSftp() {
     return () => {
       unsubHostKey()
       unsubDisconnect()
+      unsubPassphrase()
+      unsubHosts()
     }
   }, [])
 
@@ -161,6 +172,8 @@ export function useSftp() {
     setError,
     hostKeyPrompt,
     hosts,
+    refreshHosts,
+    passphraseWindow,
     sftpInfo,
     refreshSftpInfo,
     connect,

@@ -2,30 +2,48 @@ import { useState, useEffect } from 'react'
 import { Settings } from 'lucide-react'
 import { Modal } from './Modal'
 import { api } from '../../lib/api'
+import type { HiddenHost } from '../../types'
 
 interface Props {
   open: boolean
   onClose: () => void
   /** Called after the settings were saved */
   onSaved?: () => void
+  /** Called after a hidden host was unhidden (at once, not on Save) */
+  onHostsChanged?: () => void
 }
 
-export function SettingsModal({ open, onClose, onSaved }: Props) {
+export function SettingsModal({ open, onClose, onSaved, onHostsChanged }: Props) {
   const [maxConcurrent, setMaxConcurrent] = useState(6)
   const [cancelCleanup, setCancelCleanup] = useState<'remove-partial' | 'remove-all'>('remove-partial')
   const [opensshDir, setOpensshDir] = useState('')
+  const [hiddenHosts, setHiddenHosts] = useState<HiddenHost[]>([])
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [hiddenError, setHiddenError] = useState<string | null>(null)
 
   useEffect(() => {
     if (!open) return
     setError(null)
+    setHiddenError(null)
     api.getSettings().then(s => {
       setMaxConcurrent(s.maxConcurrentTransfers)
       setCancelCleanup(s.cancelCleanup)
       setOpensshDir(s.opensshDir ?? '')
     })
+    api.getHiddenHosts().then(setHiddenHosts, err => setHiddenError(`Could not read the hidden hosts: ${String(err)}`))
   }, [open])
+
+  const unhide = async (host: HiddenHost): Promise<void> => {
+    setHiddenError(null)
+    try {
+      await api.unhideHost(host)
+      onHostsChanged?.()
+      setHiddenHosts(await api.getHiddenHosts())
+    } catch (err) {
+      setHiddenError(`Could not unhide ${host.name}: ${String(err).replace(/^Error: Error invoking remote method '[^']*': (Error: )?/, '')}`)
+    }
+  }
 
   const handleSave = async () => {
     setSaving(true)
@@ -108,6 +126,42 @@ export function SettingsModal({ open, onClose, onSaved }: Props) {
           />
           <p className="text-xs text-zinc-500">
             The folder whose sftp.exe SFTP GUI runs, e.g. C:\Program Files\Git\usr\bin for Git for Windows' OpenSSH. Empty means automatic. Applies from the next connection.
+          </p>
+        </div>
+
+        <div className="space-y-2">
+          <label className="text-sm text-muted-foreground">
+            Hidden hosts
+          </label>
+          {hiddenHosts.length === 0 ? (
+            <p className="text-xs text-zinc-500">None. Hide a host with the trash icon on its row.</p>
+          ) : (
+            <ul className="max-h-32 space-y-1 overflow-y-auto">
+              {hiddenHosts.map(h => (
+                <li
+                  key={`${h.source}:${h.name}:${h.port}`}
+                  className="flex items-center justify-between gap-2 rounded-lg bg-zinc-800 px-3 py-1.5 text-sm"
+                >
+                  <span className="truncate">
+                    {h.name}
+                    {h.hostname !== h.name ? ` (${h.hostname})` : ''}
+                    {h.port !== 22 ? `:${h.port}` : ''}
+                    <span className="ml-2 text-xs text-zinc-500">{h.source === 'ssh-config' ? 'config' : 'known'}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void unhide(h)}
+                    className="shrink-0 rounded px-2 py-0.5 text-xs text-primary hover:bg-zinc-700"
+                  >
+                    Unhide
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {hiddenError && <p className="text-xs text-red-400 break-all">{hiddenError}</p>}
+          <p className="text-xs text-zinc-500">
+            Hiding only removes a row from SFTP GUI's list: ~/.ssh/config and ~/.ssh/known_hosts are never changed. A hidden host also comes back when you connect to it by typing its name.
           </p>
         </div>
 

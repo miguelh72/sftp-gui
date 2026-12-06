@@ -6,9 +6,10 @@ interface Props {
   hosts: HostInfo[]
   selectedHost: HostInfo | null
   onSelect: (host: HostInfo) => void
+  onHide: (host: HostInfo) => void
 }
 
-export function HostList({ hosts, selectedHost, onSelect }: Props) {
+export function HostList({ hosts, selectedHost, onSelect, onHide }: Props) {
   return (
     <div className="max-h-64 overflow-y-auto rounded-lg border border-border">
       {hosts.map((host, i) => (
@@ -20,8 +21,9 @@ export function HostList({ hosts, selectedHost, onSelect }: Props) {
         >
           <HostEntry
             host={host}
-            selected={selectedHost?.name === host.name}
+            selected={selectedHost?.name === host.name && selectedHost?.source === host.source}
             onClick={() => onSelect(host)}
+            onHide={() => onHide(host)}
           />
         </motion.div>
       ))}

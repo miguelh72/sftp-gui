@@ -73,7 +73,8 @@ export async function localExists(filePath: string): Promise<boolean> {
 export function listDrives(): string[] {
   try {
     const result = execFileSync(
-      'powershell.exe',
+      // by its full path: never a powershell.exe found in the working folder or PATH
+      join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
       ['-NoProfile', '-Command', "[string]::Join(',',(Get-PSDrive -PSProvider FileSystem).Root)"],
       { encoding: 'utf-8', timeout: 5000, windowsHide: true }
     )

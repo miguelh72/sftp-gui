@@ -1,20 +1,30 @@
-import { Monitor, Globe, Key } from 'lucide-react'
+import { Monitor, Trash2 } from 'lucide-react'
 import type { HostInfo } from '../../types'
 
 interface Props {
   host: HostInfo
   selected: boolean
   onClick: () => void
+  /** Hide this row in the app (never edits ~/.ssh/config or known_hosts) */
+  onHide: () => void
 }
 
-export function HostEntry({ host, selected, onClick }: Props) {
+export function HostEntry({ host, selected, onClick, onHide }: Props) {
   return (
-    <button
+    <div
+      role="button"
+      tabIndex={0}
       onClick={onClick}
+      onKeyDown={e => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          onClick()
+        }
+      }}
       className={`
-        flex w-full items-center gap-3 px-4 py-3 text-left text-sm transition-colors
+        group flex w-full cursor-pointer items-center gap-3 px-4 py-3 text-left text-sm transition-colors
         border-b border-border last:border-b-0
-        hover:bg-accent
+        hover:bg-accent focus:outline-none focus-visible:ring-2 focus-visible:ring-ring
         ${selected ? 'bg-accent' : 'bg-card'}
       `}
     >
@@ -39,6 +49,20 @@ export function HostEntry({ host, selected, onClick }: Props) {
       `}>
         {host.source === 'ssh-config' ? 'config' : 'known'}
       </span>
-    </button>
+      <button
+        type="button"
+        title="Hide this host in SFTP GUI"
+        aria-label={`Hide ${host.name}`}
+        onClick={e => {
+          e.stopPropagation()
+          onHide()
+        }}
+        // Enter/Space here hide the host (the button's own click), not select the row
+        onKeyDown={e => e.stopPropagation()}
+        className="rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-zinc-700 hover:text-red-400 focus:opacity-100 group-hover:opacity-100"
+      >
+        <Trash2 className="h-3.5 w-3.5" />
+      </button>
+    </div>
   )
 }

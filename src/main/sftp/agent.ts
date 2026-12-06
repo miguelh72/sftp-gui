@@ -1,15 +1,26 @@
-import { spawn, execFile, type ChildProcess } from 'child_process'
-import { existsSync, mkdirSync, readdirSync, unlinkSync } from 'fs'
-import { dirname, join } from 'path'
-import { homedir, hostname, userInfo } from 'os'
+import { spawn, execFileSync, type ChildProcess } from 'child_process'
+import { EventEmitter } from 'events'
+import { existsSync, mkdirSync, readdirSync, realpathSync, statSync, unlinkSync } from 'fs'
+import { homedir } from 'os'
+import { dirname, join, resolve, sep } from 'path'
 import { runsOwnAgent, missingAgentTools } from './binary-finder'
 import { dataDir } from '../config-store'
+import { run, toolEnv, identityFilesFor, keyState, fingerprint, unlockPlan, type KeyState } from './ssh-tools'
+import type { PassphraseWindowState } from './types'
 
 /** Who sftp signs in as, which decides the keys ssh tries (`~/.ssh/config` can name them per host). */
 export interface SignInTarget {
+  /** A hostname, an IP, or a ~/.ssh/config Host alias */
   host: string
-  port: number
+  /** null: ~/.ssh/config's Port (or 22) applies */
+  port: number | null
   username: string
+  /**
+   * The key chosen on the connection screen (sftp then runs with `-i <key> -o IdentitiesOnly=yes`): it is offered
+   * first, and the Host block's IdentityFiles still follow it; no other agent key is offered. null: the key files
+   * `ssh -G` reports apply, and without IdentitiesOnly also any key an ssh-agent holds.
+   */
+  identityFile?: string | null
 }
 
 /**
@@ -25,130 +36,11 @@ let agent: ChildProcess | null = null
 let agentDir: string | null = null
 let socketPath: string | null = null
 let loading: Promise<void> | null = null
-/** Keys whose passphrase window was closed without unlocking them; not asked for again while another key works */
+/** Keys whose passphrase window was closed without unlocking them; not asked for again until the user connects */
 const declined = new Set<string>()
-
-interface RunResult {
-  code: number
-  stdout: string
-  stderr: string
-  /** Why the tool could not run at all (code -1) */
-  error?: string
-}
-
-/** Runs a tool without a shell. Never rejects: a tool that cannot start, or times out, gives code -1 and `error`. */
-function run(file: string, args: string[], env: NodeJS.ProcessEnv): Promise<RunResult> {
-  return new Promise((resolve) => {
-    try {
-      execFile(file, args, { env, timeout: 10000, windowsHide: true, encoding: 'utf8' }, (err, stdout, stderr) => {
-        if (!err) return resolve({ code: 0, stdout: String(stdout), stderr: String(stderr) })
-        const result = { stdout: String(stdout), stderr: String(stderr) }
-        if (typeof err.code === 'number') return resolve({ ...result, code: err.code })
-        const why = err.killed ? 'it did not finish within 10 seconds' : err.message
-        resolve({ ...result, code: -1, error: `could not run ${file}: ${why}` })
-      })
-    } catch (err) {
-      // some failures (a file that is not a program: EFTYPE) throw here instead of reaching the callback
-      resolve({ code: -1, stdout: '', stderr: '', error: `could not run ${file}: ${err instanceof Error ? err.message : String(err)}` })
-    }
-  })
-}
-
-/** The tools here are MSYS2/Cygwin builds: `C.UTF-8` keeps non-ASCII paths intact, and messages in English. */
-function toolEnv(): NodeJS.ProcessEnv {
-  return { ...process.env, LC_ALL: 'C.UTF-8', LANG: 'C.UTF-8' }
-}
 
 function agentEnv(): NodeJS.ProcessEnv {
   return { ...toolEnv(), SSH_AUTH_SOCK: socketPath ?? '' }
-}
-
-/** The home folder an MSYS2/Cygwin ssh means by `~`: `HOME` when set (as Git for Windows configures it), else the Windows profile. */
-function msysHome(): string {
-  const home = process.env.HOME
-  if (!home) return homedir()
-  const drive = /^\/([a-zA-Z])(\/.*)?$/.exec(home)
-  return drive ? `${drive[1].toUpperCase()}:${drive[2] ?? '/'}` : home
-}
-
-/** `ssh -G`'s answer for one sign-in. */
-interface SshConfig {
-  identityFiles: string[]
-  hostname: string
-  user: string
-  port: string
-}
-
-/**
- * Expands what `ssh -G` leaves in an IdentityFile: `~`, the tokens `%%`, `%d`, `%h`, `%n`, `%p`, `%r`, `%u`, `%l`,
- * `%L`, and `${VAR}`. Returns null when it holds anything else (`%C`, `%i`, ...), which SFTP GUI cannot resolve.
- */
-function expandIdentityFile(raw: string, cfg: SshConfig, target: SignInTarget): string | null {
-  const home = msysHome().replace(/[\\/]+$/, '')
-  let p = raw === '~' || raw.startsWith('~/') ? home + raw.slice(1) : raw
-  let unresolved = false
-  p = p.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_m, name: string) => {
-    const value = process.env[name]
-    if (value === undefined) unresolved = true
-    return value ?? ''
-  })
-  const tokens: Record<string, string> = {
-    '%': '%',
-    d: home,
-    h: cfg.hostname,
-    n: target.host,
-    p: cfg.port,
-    r: cfg.user,
-    u: userInfo().username,
-    l: hostname(),
-    L: hostname().split('.')[0]
-  }
-  p = p.replace(/%(.)/g, (_m, t: string) => {
-    if (t in tokens) return tokens[t]
-    unresolved = true
-    return ''
-  })
-  return unresolved ? null : p
-}
-
-/**
- * What ssh would use for this sign-in: `ssh -G` prints the configuration, `~/.ssh/config` included, and makes no
- * connection. The identity files come in ssh's own order.
- */
-async function sshConfig(dir: string, target: SignInTarget): Promise<SshConfig> {
-  const args = ['-G']
-  if (target.port !== 22) args.push('-p', String(target.port))
-  args.push('--', `${target.username}@${target.host}`)
-  const result = await run(join(dir, 'ssh.exe'), args, toolEnv())
-  if (result.code !== 0) {
-    const reason = result.error ?? (result.stderr.trim().split('\n').pop() || `exit code ${result.code}`)
-    throw new Error(`SFTP GUI could not ask ssh which keys apply (ssh -G: ${reason})`)
-  }
-  const cfg: SshConfig = { identityFiles: [], hostname: target.host, user: target.username, port: String(target.port) }
-  for (const line of result.stdout.split(/\r?\n/)) {
-    const m = /^(\S+) (.+)$/.exec(line.trim())
-    if (!m) continue
-    const key = m[1].toLowerCase()
-    if (key === 'identityfile') cfg.identityFiles.push(m[2])
-    else if (key === 'hostname') cfg.hostname = m[2]
-    else if (key === 'user') cfg.user = m[2]
-    else if (key === 'port') cfg.port = m[2]
-  }
-  return cfg
-}
-
-type KeyState = 'open' | 'locked' | 'unusable'
-
-/**
- * `ssh-keygen -y -P ""` reads a key with an empty passphrase and never prompts. It succeeds only for a key without
- * one; it reports "incorrect passphrase" only for a key with one. Anything else (no such file, not a key, a format
- * this OpenSSH cannot read) is not a key sftp could use either.
- */
-async function keyState(dir: string, file: string): Promise<KeyState> {
-  const result = await run(join(dir, 'ssh-keygen.exe'), ['-y', '-P', '', '-f', file], toolEnv())
-  if (result.code === 0) return 'open'
-  if (/incorrect passphrase/i.test(result.stderr)) return 'locked'
-  return 'unusable'
 }
 
 interface ApplicableKeys {
@@ -158,27 +50,41 @@ interface ApplicableKeys {
   open: string | null
   /** IdentityFile values holding something SFTP GUI cannot resolve */
   unresolved: string[]
+  /** A chosen key that is not a key this OpenSSH can read */
+  unusable: string | null
 }
 
 async function applicableKeys(dir: string, target: SignInTarget): Promise<ApplicableKeys> {
   const missing = ['ssh.exe', 'ssh-keygen.exe'].filter((t) => missingAgentTools(dir).includes(t))
   if (missing.length > 0) throw new Error(`${dir} has no ${missing.join(', ')}, so SFTP GUI could not check your keys`)
-  const cfg = await sshConfig(dir, target)
-  const result: ApplicableKeys = { locked: [], open: null, unresolved: [] }
-  const seen = new Set<string>()
-  for (const raw of cfg.identityFiles) {
-    const file = expandIdentityFile(raw, cfg, target)
-    if (file === null) {
-      result.unresolved.push(raw)
-      continue
-    }
-    if (seen.has(file)) continue
-    seen.add(file)
+  // The keys sftp will offer, in order, read from `ssh -G` with the same options sftp gets: a chosen key comes
+  // first, and the host block's IdentityFiles still follow it (-i cannot remove them)
+  const { files, unresolved } = await identityFilesFor(dir, {
+    host: target.host,
+    port: target.port,
+    username: target.username,
+    identityFile: target.identityFile ?? null
+  })
+  // States up to the first key without a passphrase: the rule (unlockPlan) looks no further
+  const states: { file: string; state: KeyState }[] = []
+  let unusable: string | null = null
+  for (const file of files) {
     const state = await keyState(dir, file)
-    if (state === 'open') return { locked: [], open: file, unresolved: result.unresolved }
-    if (state === 'locked') result.locked.push(file)
+    states.push({ file, state })
+    if ((state === 'unusable' || state === 'error') && target.identityFile && sameFile(file, target.identityFile)) unusable = file
+    if (state === 'open') break
   }
-  return result
+  const plan = unlockPlan(states, !!target.identityFile)
+  return { locked: plan.locked, open: plan.open, unresolved, unusable }
+}
+
+function sameFile(a: string, b: string): boolean {
+  return a.replace(/\\/g, '/').toLowerCase() === b.replace(/\\/g, '/').toLowerCase()
+}
+
+/** Keys whose window was closed are asked for again from a connect the user starts (main calls this then). */
+export function clearDeclined(): void {
+  declined.clear()
 }
 
 /** An agent the user already runs, reachable and holding keys: SFTP GUI then leaves the environment alone. */
@@ -282,9 +188,146 @@ async function startAgent(dir: string): Promise<void> {
   }
 }
 
+/** The fixed title of the console window the fallback opens */
+export const CONSOLE_TITLE = "SFTP GUI: type your SSH key's passphrase"
+
+/**
+ * Git for Windows' own passphrase dialog, `<git>\mingw64\bin\git-askpass.exe` (or mingw32), when the OpenSSH folder
+ * is Git's `<git>\usr\bin`. null for any other OpenSSH (MSYS2, Cygwin): the console window is used then.
+ */
+export function gitAskpass(dir: string): string | null {
+  // Only inside a Git for Windows installation: <git>\usr\bin with <git>\cmd\git.exe beside it, and the helper
+  // resolved to a real path inside that same root. A folder two levels above any other OpenSSH (C:\cygwin64\bin ->
+  // C:\mingw64\bin) could be another user's.
+  let bin: string
+  try {
+    bin = realpathSync.native(dir)
+  } catch {
+    return null
+  }
+  if (!/[\\/]usr[\\/]bin$/i.test(bin)) return null
+  const root = resolve(bin, '..', '..')
+  if (!isFile(join(root, 'cmd', 'git.exe'))) return null
+  for (const flavour of ['mingw64', 'mingw32']) {
+    const candidate = join(root, flavour, 'bin', 'git-askpass.exe')
+    if (!isFile(candidate)) continue
+    const real = realpathSync.native(candidate)
+    if (real.toLowerCase().startsWith((root.endsWith(sep) ? root : root + sep).toLowerCase())) return real
+  }
+  return null
+}
+
+function isFile(p: string): boolean {
+  try {
+    return statSync(p).isFile()
+  } catch {
+    return false
+  }
+}
+
+export function powershellPath(): string {
+  return join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+}
+
+let lastFront: Promise<boolean> = Promise.resolve(false)
+/** Whether the last bring-to-front found and activated its window (for tests). */
+export function lastBringToFront(): Promise<boolean> {
+  return lastFront
+}
+
+/**
+ * Brings the passphrase window to the front once it appears (best effort: Windows may only flash it in the
+ * taskbar). PowerShell with a fixed script and WScript.Shell's AppActivate: Git's dialog is found as a descendant of
+ * the spawned ssh-add (ssh-add forks before running it, so it is a grandchild), the console window by its fixed
+ * title. Never waited for by the sign-in.
+ */
+function bringToFront(match: { ancestorPid: number } | { title: string }): void {
+  const find =
+    'ancestorPid' in match
+      ? `$all = @{}; Get-CimInstance Win32_Process | ForEach-Object { $all[[int]$_.ProcessId] = $_ }; ` +
+        `$ok = $false; foreach ($p in $all.Values) { if ($p.Name -ne 'git-askpass.exe') { continue }; ` +
+        `$q = $p; for ($d = 0; $d -lt 6 -and $q; $d++) { if ([int]$q.ParentProcessId -eq ${Math.trunc(match.ancestorPid)}) { $ok = $ws.AppActivate([int]$p.ProcessId); break }; $q = $all[[int]$q.ParentProcessId] } }`
+      : `$ok = $ws.AppActivate('${match.title.replace(/'/g, "''")}')`
+  const script = `$ws = New-Object -ComObject WScript.Shell; for ($i = 0; $i -lt 40; $i++) { ${find}; if ($ok) { exit 0 }; Start-Sleep -Milliseconds 250 }; exit 1`
+  endFront()
+  lastFront = new Promise((done) => {
+    try {
+      const ps = spawn(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: 'ignore', windowsHide: true })
+      front = ps
+      ps.on('error', () => done(false))
+      ps.on('exit', (code) => {
+        if (front === ps) front = null
+        done(code === 0)
+      })
+    } catch {
+      done(false)
+    }
+  })
+}
+
+/** The PowerShell bringing a passphrase window to the front, while it still looks for it */
+let front: ChildProcess | null = null
+
+/** Ends that PowerShell: the window it looks for has closed, or the app quits. */
+function endFront(): void {
+  const ps = front
+  front = null
+  if (ps && ps.exitCode === null && ps.signalCode === null) ps.kill()
+}
+
+/** The ssh-add (or console cmd) asking for a passphrase right now, ended with its window when the app quits. */
+let asking: ChildProcess | null = null
+
+function endAsking(): void {
+  endFront()
+  const child = asking
+  asking = null
+  if (!child?.pid || child.exitCode !== null) return
+  try {
+    // the whole tree: ssh-add's forked child and Git's dialog, or cmd's ssh-add and its console window
+    execFileSync(join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe'), ['/PID', String(child.pid), '/T', '/F'], {
+      stdio: 'ignore',
+      windowsHide: true,
+      timeout: 5000
+    })
+  } catch {
+    // already gone
+  }
+}
+
+/**
+ * Asks for the keys' passphrase in Git's own dialog: ssh-add runs it as SSH_ASKPASS and reads the answer from the
+ * helper's stdout through a pipe between those two processes only. SFTP GUI gives ssh-add no pipe at all
+ * (stdio 'ignore'), so the passphrase never passes through SFTP GUI. ssh-add asks again after a wrong passphrase,
+ * and stops for a key when the dialog is cancelled or closed (the helper then exits without an answer).
+ */
+function addKeysWithAskpass(dir: string, keys: string[], helper: string): Promise<void> {
+  return new Promise((resolvePromise, reject) => {
+    let child: ChildProcess
+    try {
+      child = spawn(join(dir, 'ssh-add.exe'), keys, {
+        env: { ...agentEnv(), SSH_ASKPASS: helper, SSH_ASKPASS_REQUIRE: 'force' },
+        stdio: 'ignore',
+        windowsHide: true
+      })
+    } catch (err) {
+      reject(new Error(`SFTP GUI could not open the passphrase dialog: ${err instanceof Error ? err.message : String(err)}`))
+      return
+    }
+    asking = child
+    if (child.pid) bringToFront({ ancestorPid: child.pid })
+    child.on('exit', () => {
+      if (asking === child) asking = null
+      endFront() // the dialog is gone: stop looking for it
+      resolvePromise()
+    })
+    child.on('error', (err) => reject(new Error(`SFTP GUI could not open the passphrase dialog: ${err.message}`)))
+  })
+}
+
 /**
  * Asks for the keys' passphrase in ssh-add's own console window, so the passphrase goes from the keyboard to
- * ssh-add and never passes through SFTP GUI.
+ * ssh-add and never passes through SFTP GUI. The fallback when there is no Git askpass helper.
  */
 function addKeysInConsole(dir: string, keys: string[]): Promise<void> {
   // `start /wait` gives ssh-add a console window of its own as its keyboard and screen. Spawned directly, its
@@ -295,10 +338,7 @@ function addKeysInConsole(dir: string, keys: string[]): Promise<void> {
   if (bad) {
     return Promise.reject(new Error(`SFTP GUI cannot open the passphrase window: this path holds a character cmd would interpret: ${bad}`))
   }
-  const commandLine = [
-    '/d /c start "SFTP GUI: type your SSH key\'s passphrase" /wait',
-    ...paths.map((p) => `"${p}"`)
-  ].join(' ')
+  const commandLine = [`/d /c start "${CONSOLE_TITLE}" /wait`, ...paths.map((p) => `"${p}"`)].join(' ')
   const cmd = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe')
   return new Promise((resolve, reject) => {
     let child: ChildProcess
@@ -313,14 +353,39 @@ function addKeysInConsole(dir: string, keys: string[]): Promise<void> {
       reject(new Error(`SFTP GUI could not open the passphrase window: ${err instanceof Error ? err.message : String(err)}`))
       return
     }
-    child.on('exit', () => resolve())
+    asking = child
+    bringToFront({ title: CONSOLE_TITLE })
+    child.on('exit', () => {
+      if (asking === child) asking = null
+      endFront() // the window is gone: stop looking for it
+      resolve()
+    })
     child.on('error', (err) => reject(new Error(`SFTP GUI could not open the passphrase window: ${err.message}`)))
   })
 }
 
-async function fingerprint(dir: string, key: string): Promise<string | null> {
-  const result = await run(join(dir, 'ssh-keygen.exe'), ['-l', '-f', key], toolEnv())
-  return result.code === 0 ? (/SHA256:\S+/.exec(result.stdout)?.[0] ?? null) : null
+/**
+ * Tells the app a passphrase window is open (and for which keys) or has closed, so the connection screen can say
+ * so. Carries key paths and the state only, never anything typed.
+ */
+export const passphraseEvents = new EventEmitter()
+export type { PassphraseWindowState }
+
+function shortPath(p: string): string {
+  const home = homedir()
+  return p.toLowerCase().startsWith(home.toLowerCase()) ? '~' + p.slice(home.length).replace(/\\/g, '/') : p
+}
+
+async function askForPassphrases(dir: string, keys: string[]): Promise<void> {
+  const state: PassphraseWindowState = { open: true, keys: keys.map(shortPath) }
+  passphraseEvents.emit('state', state)
+  try {
+    const helper = gitAskpass(dir)
+    if (helper) await addKeysWithAskpass(dir, keys, helper)
+    else await addKeysInConsole(dir, keys)
+  } finally {
+    passphraseEvents.emit('state', { ...state, open: false })
+  }
 }
 
 /** Whether SFTP GUI's agent holds at least one key. */
@@ -358,12 +423,11 @@ async function unlock(dir: string, keys: string[]): Promise<void> {
       throw new Error("SFTP GUI's ssh-agent started but does not answer")
     }
   }
-  let needed = await notInAgent(dir, keys)
-  // While another key works, a key whose window was closed is not asked for again (a new connect asks again
-  // only when the agent holds nothing)
-  if (await agentHoldsKeys(dir)) needed = needed.filter((k) => !declined.has(k))
+  // A key whose window was closed is not asked for again until the user starts a connect (main then calls
+  // clearDeclined): the pool's transfer sessions never reopen a window the user just cancelled
+  const needed = (await notInAgent(dir, keys)).filter((k) => !declined.has(k))
   if (needed.length === 0) return
-  await addKeysInConsole(dir, needed)
+  await askForPassphrases(dir, needed)
   const still = await notInAgent(dir, needed)
   for (const key of needed) {
     if (still.includes(key)) declined.add(key)
@@ -396,9 +460,11 @@ export async function authEnv(sftpPath: string, target: SignInTarget): Promise<A
     ? `SFTP GUI could not resolve the tokens in IdentityFile ${keys.unresolved.join(', ')}, so it did not check that key`
     : undefined
   if (keys.locked.length === 0) {
-    const why = keys.open
-      ? `SFTP GUI unlocked no key because ${keys.open} has no passphrase and sftp uses it directly`
-      : 'SFTP GUI found no key file with a passphrase among those ssh tries for this host'
+    const why = keys.unusable
+      ? `the chosen key ${keys.unusable} is not a key this OpenSSH can read`
+      : keys.open
+        ? `SFTP GUI unlocked no key because ${keys.open} has no passphrase and sftp uses it directly`
+        : 'SFTP GUI found no key file with a passphrase among those ssh tries for this host'
     return { env: {}, note: joinNotes(why, unresolved) }
   }
   if (await userAgentAnswers(dir)) {
@@ -426,13 +492,69 @@ export async function authEnv(sftpPath: string, target: SignInTarget): Promise<A
     ? `the passphrase window was closed without unlocking ${notUnlocked.join(', ')}`
     : undefined
   const note = joinNotes(failure, closed, unresolved)
-  // Any key the agent holds may be the one the server accepts: sftp offers them all
+  // Any key the agent holds may be the one the server accepts: without IdentitiesOnly sftp offers them all, before
+  // the key files the agent does not hold. With IdentitiesOnly (a chosen key's, or the Host block's), ssh takes from
+  // the agent only the keys of the files it offers anyway: the chosen key and the Host block's IdentityFiles
   if (await agentHoldsKeys(dir)) return { env: { SSH_AUTH_SOCK: socketPath as string }, note }
   return { env: {}, note: note ?? "SFTP GUI's ssh-agent holds no key" }
 }
 
+/** What a connect would do about passphrases, for the connection screen (see passphrasePreview). */
+export interface PassphrasePreview {
+  /** The keys whose passphrase SFTP GUI will ask for, in order */
+  ask: string[]
+  /** Why SFTP GUI asks for none although an offered key has a passphrase; null otherwise */
+  reason: string | null
+  /**
+   * Whether ssh also tries the keys an ssh-agent holds (no IdentitiesOnly, and an agent reachable for this sign-in);
+   * they come before the key files the agent does not hold
+   */
+  agentKeysTried: boolean
+}
+
+function baseName(p: string): string {
+  return p.split(/[\\/]/).pop() ?? p
+}
+
+/**
+ * The same decisions authEnv makes, without asking for anything: which keys would be unlocked for key files offered
+ * in this order with these states, and whether an agent's other keys are tried too. `chosen`: a key was chosen;
+ * `identitiesOnly`: IdentitiesOnly applies (a chosen key's, or the Host block's). A key cancelled earlier is asked
+ * for again at the user's next connect, so it counts as asked here.
+ */
+export async function passphrasePreview(
+  sftpPath: string,
+  states: { file: string; state: KeyState }[],
+  chosen: boolean,
+  identitiesOnly: boolean
+): Promise<PassphrasePreview> {
+  const dir = dirname(sftpPath)
+  const anyLocked = states.some((s) => s.state === 'locked')
+  if (!runsOwnAgent(dir)) {
+    // Win32-OpenSSH: ssh uses the Windows ssh-agent service (or SSH_AUTH_SOCK) by itself; `ssh-add -l` exits 0 when
+    // that agent holds keys
+    const agentKeysTried = !identitiesOnly && (await run(join(dir, 'ssh-add.exe'), ['-l'], toolEnv())).code === 0
+    const reason = anyLocked ? 'with Win32-OpenSSH, load it into the Windows ssh-agent service (ssh-add)' : null
+    return { ask: [], reason, agentKeysTried }
+  }
+  const plan = unlockPlan(states, chosen)
+  const userAgent = await userAgentAnswers(dir)
+  // sftp gets an agent when the user's own answers, or SFTP GUI's once it unlocks a key for this sign-in
+  const agentKeysTried = !identitiesOnly && (userAgent || plan.locked.length > 0)
+  if (plan.locked.length === 0) {
+    const reason = anyLocked && plan.open ? `not asked: ${baseName(plan.open)} has no passphrase and sftp uses it directly` : null
+    return { ask: [], reason, agentKeysTried }
+  }
+  if (userAgent) {
+    return { ask: [], reason: 'not asked: your own ssh-agent (SSH_AUTH_SOCK) is in charge; add the key there with ssh-add', agentKeysTried }
+  }
+  const ask = agent && agent.exitCode === null && socketPath ? await notInAgent(dir, plan.locked) : plan.locked
+  return { ask, reason: ask.length === 0 ? 'already unlocked in this launch' : null, agentKeysTried }
+}
+
 /** Ends SFTP GUI's agent, which forgets the unlocked keys, and removes its socket file. */
 export function stopAgent(): void {
+  endAsking() // a passphrase window still open (and its ssh-add) ends with the app
   if (agent && agent.exitCode === null) agent.kill()
   agent = null
   agentDir = null

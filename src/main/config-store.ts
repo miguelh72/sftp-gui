@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'fs'
 import { join } from 'path'
 import { app } from 'electron'
-import type { AppSettings } from './schemas'
+import type { AppSettings, HiddenHost } from './schemas'
 
 export type { AppSettings }
 
@@ -21,6 +21,16 @@ interface AppConfig {
     maximized?: boolean
   }
   settings?: AppSettings
+  /** The key chosen on the connection screen, per connect target (lowercase): a path inside ~/.ssh */
+  hostKeys?: Record<string, string>
+  /** Host rows hidden from the list (~/.ssh/config and known_hosts are never edited) */
+  hiddenHosts?: HiddenHost[]
+}
+
+export type { HiddenHost }
+
+export function hiddenHostId(h: Pick<HiddenHost, 'source' | 'name' | 'port'>): string {
+  return `${h.source}:${h.name.toLowerCase()}:${h.port}`
 }
 
 const DEFAULT_CONFIG: AppConfig = {
@@ -86,4 +96,42 @@ export function setSettings(settings: AppSettings): void {
   const config = loadConfig()
   config.settings = settings
   saveConfig(config)
+}
+
+export function getHostKey(target: string): string | null {
+  const key = loadConfig().hostKeys?.[target.toLowerCase()]
+  return typeof key === 'string' && key ? key : null
+}
+
+/** Saves the key chosen for a connect target; null = default (ssh decides). The path must be validated first. */
+export function setHostKey(target: string, keyPath: string | null): void {
+  const config = loadConfig()
+  const keys = { ...(config.hostKeys ?? {}) }
+  if (keyPath) keys[target.toLowerCase()] = keyPath
+  else delete keys[target.toLowerCase()]
+  config.hostKeys = keys
+  saveConfig(config)
+}
+
+export function getHiddenHosts(): HiddenHost[] {
+  const list = loadConfig().hiddenHosts
+  return Array.isArray(list)
+    ? list.filter((h) => h && typeof h.name === 'string' && typeof h.hostname === 'string' && typeof h.port === 'number')
+    : []
+}
+
+function setHiddenHosts(list: HiddenHost[]): void {
+  const config = loadConfig()
+  config.hiddenHosts = list
+  saveConfig(config)
+}
+
+export function hideHost(host: HiddenHost): void {
+  const list = getHiddenHosts().filter((h) => hiddenHostId(h) !== hiddenHostId(host))
+  setHiddenHosts([...list, host])
+}
+
+export function unhideHosts(ids: string[]): void {
+  if (ids.length === 0) return
+  setHiddenHosts(getHiddenHosts().filter((h) => !ids.includes(hiddenHostId(h))))
 }
