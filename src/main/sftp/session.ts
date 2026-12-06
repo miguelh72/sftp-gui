@@ -3,6 +3,7 @@ import { v4 as uuidv4 } from 'uuid'
 import * as pty from 'node-pty'
 import stripAnsi from 'strip-ansi'
 import { findSftpBinary } from './binary-finder'
+import { authEnv } from './agent'
 import {
   detectHostKeyPrompt,
   detectAuthPrompt,
@@ -63,6 +64,14 @@ export class SftpSession extends EventEmitter {
     this.buffer = ''
     this.lastConfig = config
 
+    let auth: Record<string, string>
+    try {
+      auth = await authEnv(this.binaryPath)
+    } catch (err) {
+      this.connecting = false
+      throw err
+    }
+
     const args: string[] = []
     if (config.port !== 22) {
       args.push('-P', String(config.port))
@@ -77,6 +86,7 @@ export class SftpSession extends EventEmitter {
           rows: 30,
           env: {
             ...process.env,
+            ...auth,
             LC_ALL: 'C',
             LANG: 'C'
           } as Record<string, string>
@@ -113,7 +123,11 @@ export class SftpSession extends EventEmitter {
           clearTimeout(connectTimeout)
           this.connecting = false
           this.kill()
-          reject(new Error('Password authentication not supported. Use SSH key-based auth via ssh-agent.'))
+          reject(
+            new Error(
+              'sftp asked for a password or passphrase, which SFTP GUI never types. Sign in with an SSH key; for a key with a passphrase, use an OpenSSH whose ssh-agent SFTP GUI runs (Git for Windows, MSYS2, Cygwin), or load the key into the Windows ssh-agent service.'
+            )
+          )
           return
         }
 

@@ -2,6 +2,7 @@ import { app, BrowserWindow, Menu, shell, screen } from 'electron'
 import { join } from 'path'
 import { registerIpcHandlers } from './ipc-handlers'
 import { getWindowState, setWindowState } from './config-store'
+import { stopAgent } from './sftp/agent'
 
 let mainWindow: BrowserWindow | null = null
 
@@ -106,4 +107,9 @@ app.whenReady().then(() => {
 
 app.on('window-all-closed', () => {
   app.quit()
+})
+
+// SFTP GUI's ssh-agent forgets the unlocked keys when the app quits
+app.on('will-quit', () => {
+  stopAgent()
 })

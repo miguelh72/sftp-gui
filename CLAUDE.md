@@ -21,11 +21,13 @@ Lightweight Electron + React app that wraps the system's `sftp.exe` binary direc
 3. Follow with sentinel: `!echo __DONE_<uuid>__`
 4. Buffer output until sentinel appears, then parse
 
-**Auth:** Key-based only (via ssh-agent). No password/passphrase handling. Password prompts are detected and rejected with an error.
+**Auth:** Key-based only. The app never types a password or passphrase: a prompt reaching the pty is detected and rejected with an error. A key without a passphrase is read by sftp directly. A key with one is unlocked by `src/main/sftp/agent.ts`, only when the sftp in use is an MSYS2/Cygwin build (Git for Windows' among them: `msys-2.0.dll` or `cygwin1.dll` beside it): the app runs that build's `ssh-agent -D -a <userData>/ssh-agent.sock` for its own lifetime, and on the first connect opens `ssh-add` in a console window of its own (`cmd /d /c start "<title>" /wait`), where the user types the passphrase; every session then gets `SSH_AUTH_SOCK`. `will-quit` kills the agent and removes the socket. With Win32-OpenSSH the Windows ssh-agent service is the user's, and the app adds nothing.
+- ⚠️ Never spawn `ssh-add` straight from Node to prompt: its stdin is then Node's (`NUL`), it sees no terminal, never prompts and fails at once. `start /wait` gives it the new console as its keyboard and screen.
+- ⚠️ Which default keys have a passphrase is found with `ssh-keygen -y -P "" -f <key>` (succeeds only without one, never prompts); a key needing none never starts the agent, so that setup behaves exactly as before.
 
 **Environment:** `LC_ALL=C` and pty columns=500 for clean, unwrapped English output.
 
-**Binary discovery:** Checks known paths first (prefers `C:\Program Files\OpenSSH\sftp.exe` for post-quantum), then falls back to `where sftp.exe`.
+**Binary discovery:** The first `sftp.exe` in PATH (`where sftp.exe`), so the OpenSSH the user put first wins; then `C:\Program Files\OpenSSH`, `C:\Program Files (x86)\OpenSSH` and Git for Windows' `usr\bin`. Windows' built-in `C:\Windows\System32\OpenSSH` (8.1, no post-quantum key exchange) is used only when nothing else is found, even when it comes first in PATH.
 
 **Auto-refresh:** Both panes poll every 1 second via silent background fetches. Polling returns `null` during transient states (abort/reconnect) so the UI keeps showing previous entries instead of flashing empty.
 
@@ -63,6 +65,7 @@ sftp-gui/
 │   │   │   ├── output-parser.ts  # Parse ls output, progress, prompt detection
 │   │   │   ├── ssh-config-reader.ts  # Parse ~/.ssh/config + known_hosts
 │   │   │   ├── binary-finder.ts  # Find sftp.exe on system (execFileSync, no shell)
+│   │   │   ├── agent.ts          # The app's own ssh-agent for a key with a passphrase (MSYS2/Cygwin OpenSSH)
 │   │   │   └── types.ts
 │   │   ├── transfers/
 │   │   │   ├── transfer-manager.ts   # Session pool, file-level work queue, concurrent transfers
@@ -151,6 +154,7 @@ The following security measures are in place (from a formal audit):
 - **URL validation** — `shell.openExternal()` restricted to `https:`/`http:` protocols
 - **No shell interpretation** — `execFileSync` used instead of `execSync` everywhere
 - **Password auth rejected** — detects password/passphrase prompts and refuses with a clear error
+- **Passphrase never in the app** — typed into `ssh-add`'s own console window; the app's agent holds the key in memory only and ends with the app; its socket file sits in `userData`
 
 ## Supply Chain Security
 
