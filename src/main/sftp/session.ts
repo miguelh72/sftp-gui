@@ -2,8 +2,9 @@ import { EventEmitter } from 'events'
 import { v4 as uuidv4 } from 'uuid'
 import * as pty from 'node-pty'
 import stripAnsi from 'strip-ansi'
-import { findSftpBinary } from './binary-finder'
+import { dirname } from 'path'
 import { authEnv } from './agent'
+import { runsOwnAgent } from './binary-finder'
 import {
   detectHostKeyPrompt,
   detectAuthPrompt,
@@ -18,6 +19,30 @@ import type { ConnectionConfig, RemoteFileEntry, SftpCommand, TransferProgress }
 // In a pty, Enter sends \r on Windows (conpty) and \n on Unix
 const EOL = process.platform === 'win32' ? '\r' : '\n'
 
+/**
+ * English, unlocalised output for parsing. An MSYS2/Cygwin sftp (Git for Windows') needs `C.UTF-8`: in plain `C` it
+ * drops the UTF-8 bytes 0x80-0x9F of typed commands and escapes them in listings, so a name such as `Ünïcödé.txt`
+ * cannot be uploaded, downloaded or deleted. Win32-OpenSSH keeps `C`.
+ */
+function sftpLocale(sftpPath: string): Record<string, string> {
+  const locale = runsOwnAgent(dirname(sftpPath)) ? 'C.UTF-8' : 'C'
+  return { LC_ALL: locale, LANG: locale }
+}
+
+/** What sftp's password or passphrase prompt means, which SFTP GUI never answers. */
+function authPromptError(output: string, note: string | undefined): string {
+  // note: what SFTP GUI did about keys with a passphrase, and why (from authEnv; none with Win32-OpenSSH)
+  const why = note ? ` ${note.charAt(0).toUpperCase()}${note.slice(1)}.` : ''
+  const key = /passphrase for key '([^']*)'/i.exec(output)
+  if (key || /passphrase/i.test(output)) {
+    const advice = note
+      ? ''
+      : ' With Win32-OpenSSH, load the key into the Windows ssh-agent service (ssh-add); with Git for Windows, MSYS2 or Cygwin OpenSSH (Settings, OpenSSH folder), SFTP GUI asks for it once in a window of its own.'
+    return `sftp asked for the passphrase of ${key ? key[1] : 'a key'}, which SFTP GUI never types.${why}${advice}`
+  }
+  return `The server asked for a password: none of your SSH keys was accepted. SFTP GUI signs in with SSH keys only.${why}`
+}
+
 export class SftpSession extends EventEmitter {
   private ptyProcess: pty.IPty | null = null
   private buffer = ''
@@ -28,21 +53,26 @@ export class SftpSession extends EventEmitter {
   private binaryPath: string
   private lastConfig: ConnectionConfig | null = null
   private ptyGeneration = 0
+  private connectAttempt = 0
   private dataDisposable: { dispose(): void } | null = null
 
-  constructor() {
+  /** @param sftpPath the sftp to run (from `locateSftp`); a transfer session uses its browsing session's */
+  constructor(sftpPath: string) {
     super()
-    const binary = findSftpBinary()
-    if (!binary) throw new Error('sftp.exe not found on system')
-    this.binaryPath = binary
+    this.binaryPath = sftpPath
   }
 
   get isConnected(): boolean {
     return this.connected
   }
 
+  get sftpPath(): string {
+    return this.binaryPath
+  }
+
   private static readonly SAFE_HOST = /^[a-zA-Z0-9._\-:[\]]+$/
-  private static readonly SAFE_USER = /^[a-zA-Z0-9._\-]+$/
+  // No leading '-': sftp would read `-x@host` as an option
+  private static readonly SAFE_USER = /^[a-zA-Z0-9._][a-zA-Z0-9._\-]*$/
 
   async connect(config: ConnectionConfig): Promise<void> {
     if (this.connected || this.connecting) {
@@ -63,14 +93,19 @@ export class SftpSession extends EventEmitter {
     this.connecting = true
     this.buffer = ''
     this.lastConfig = config
+    const attempt = ++this.connectAttempt
 
-    let auth: Record<string, string>
+    // Designed never to fail (when a key cannot be unlocked, sftp still tries and auth.note says why if it asks for a
+    // passphrase); should it throw anyway, this attempt must not leave the session stuck as connecting
+    let auth: Awaited<ReturnType<typeof authEnv>>
     try {
-      auth = await authEnv(this.binaryPath)
+      auth = await authEnv(this.binaryPath, config)
     } catch (err) {
-      this.connecting = false
+      if (attempt === this.connectAttempt) this.connecting = false
       throw err
     }
+    // Killed, aborted or reconnected while the passphrase window was open: this attempt must not start sftp
+    if (attempt !== this.connectAttempt) throw new Error('Connection cancelled')
 
     const args: string[] = []
     if (config.port !== 22) {
@@ -86,9 +121,8 @@ export class SftpSession extends EventEmitter {
           rows: 30,
           env: {
             ...process.env,
-            ...auth,
-            LC_ALL: 'C',
-            LANG: 'C'
+            ...auth.env,
+            ...sftpLocale(this.binaryPath)
           } as Record<string, string>
         })
       } catch (err) {
@@ -97,14 +131,15 @@ export class SftpSession extends EventEmitter {
         return
       }
 
+      // Store the disposable so we can remove this listener once connected
+      let settled = false
       let connectTimeout = setTimeout(() => {
+        settled = true
         this.connecting = false
         this.kill()
         reject(new Error('Connection timed out'))
       }, 30000)
 
-      // Store the disposable so we can remove this listener once connected
-      let settled = false
       const connectDisposable = this.ptyProcess.onData((data: string): void => {
         const clean = stripAnsi(data)
         this.buffer += clean
@@ -123,11 +158,7 @@ export class SftpSession extends EventEmitter {
           clearTimeout(connectTimeout)
           this.connecting = false
           this.kill()
-          reject(
-            new Error(
-              'sftp asked for a password or passphrase, which SFTP GUI never types. Sign in with an SSH key; for a key with a passphrase, use an OpenSSH whose ssh-agent SFTP GUI runs (Git for Windows, MSYS2, Cygwin), or load the key into the Windows ssh-agent service.'
-            )
-          )
+          reject(new Error(authPromptError(this.buffer, auth.note)))
           return
         }
 
@@ -167,6 +198,15 @@ export class SftpSession extends EventEmitter {
       const generation = this.ptyGeneration
       this.ptyProcess.onExit(({ exitCode }) => {
         clearTimeout(connectTimeout)
+
+        // sftp ended before reaching its prompt with output none of the checks above recognised (or was killed):
+        // settle the connect, so no caller waits forever
+        if (!settled) {
+          settled = true
+          if (generation === this.ptyGeneration) this.connecting = false
+          const lastLine = this.buffer.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).pop()
+          reject(new Error(`sftp ended before connecting${lastLine ? `: ${lastLine}` : ` (exit code ${exitCode})`}`))
+        }
 
         // If abort() incremented the generation, this is a stale PTY — skip cleanup
         if (generation !== this.ptyGeneration) return
@@ -354,7 +394,7 @@ export class SftpSession extends EventEmitter {
   private checkSftpError(output: string): void {
     if (!output) return
     // sftp errors: known prefixes at start of line, or trailing ": Failure" / ": Permission denied"
-    if (/^(Couldn't|Cannot|Permission denied|Failure|No such|remote \w+:)/im.test(output)) {
+    if (/^(Couldn't|Cannot|Permission denied|Failure|No such|remote \w+:|File "[^"]*" not found)/im.test(output)) {
       throw new Error(output)
     }
     if (/:\s*(Failure|Permission denied|No such file or directory)\s*$/m.test(output)) {
@@ -390,13 +430,21 @@ export class SftpSession extends EventEmitter {
   }
 
   async download(remotePath: string, localPath: string): Promise<void> {
-    const output = await this.execute(`get -r ${this.escapePath(remotePath)} ${this.escapePath(localPath)}`)
+    const output = await this.execute(`get -r ${this.escapePath(remotePath)} ${this.escapeLocalPath(localPath)}`)
     this.checkSftpError(output)
   }
 
   async upload(localPath: string, remotePath: string): Promise<void> {
-    const output = await this.execute(`put -r ${this.escapePath(localPath)} ${this.escapePath(remotePath)}`)
+    const output = await this.execute(`put -r ${this.escapeLocalPath(localPath)} ${this.escapePath(remotePath)}`)
     this.checkSftpError(output)
+  }
+
+  /**
+   * A local path with forward slashes (`C:/Users/...`), which every Windows sftp reads. Git for Windows' sftp globs
+   * a local path and takes each backslash as an escape, so `C:\Users\...` would lose them.
+   */
+  private escapeLocalPath(p: string): string {
+    return this.escapePath(process.platform === 'win32' ? p.replace(/\\/g, '/') : p)
   }
 
   private escapePath(p: string): string {
@@ -416,6 +464,7 @@ export class SftpSession extends EventEmitter {
 
     // Invalidate the old PTY's onExit handler before any async work
     this.ptyGeneration++
+    this.connectAttempt++
 
     // Reject current command and all queued commands
     if (this.currentCommand) {
@@ -461,11 +510,34 @@ export class SftpSession extends EventEmitter {
   }
 
   kill(): void {
+    this.connectAttempt++ // a connect still waiting for the passphrase window must not start sftp
     if (this.ptyProcess) {
       this.ptyProcess.kill()
       this.ptyProcess = null
     }
     this.connected = false
     this.connecting = false
+  }
+
+  /**
+   * Ends sftp and resolves once its process has exited, so callers can end sessions one at a time (see
+   * TransferManager.closeInTurn). sftp is killed rather than sent `exit`: node-pty reports a process that exits by
+   * itself about a second late, while a kill is reported in about 100 ms; the server sees the connection close
+   * either way. Gives up waiting after a few seconds.
+   */
+  async close(): Promise<void> {
+    const p = this.ptyProcess
+    if (!p) {
+      this.kill()
+      return
+    }
+    const exited = new Promise<void>((resolve) => {
+      const listener = p.onExit(() => {
+        listener.dispose()
+        resolve()
+      })
+    })
+    this.kill()
+    await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 5000))])
   }
 }

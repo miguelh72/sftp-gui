@@ -7,7 +7,8 @@ export type { AppSettings }
 
 const DEFAULT_SETTINGS: AppSettings = {
   maxConcurrentTransfers: 6,
-  cancelCleanup: 'remove-partial'
+  cancelCleanup: 'remove-partial',
+  opensshDir: null
 }
 
 interface AppConfig {
@@ -26,8 +27,16 @@ const DEFAULT_CONFIG: AppConfig = {
   rememberedUsers: {}
 }
 
+/**
+ * SFTP GUI's data folder: config.json and the agent's socket. It is Electron's userData, which `index.ts` sets to
+ * `%APPDATA%\sftp-gui` unless `--user-data-dir` names another; a test sets it with `app.setPath('userData', ...)`.
+ */
+export function dataDir(): string {
+  return app.getPath('userData')
+}
+
 function getConfigPath(): string {
-  const dir = join(app.getPath('appData'), 'sftp-gui')
+  const dir = dataDir()
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
   return join(dir, 'config.json')
 }
@@ -67,7 +76,10 @@ export function setWindowState(state: NonNullable<AppConfig['windowState']>): vo
 
 export function getSettings(): AppSettings {
   const config = loadConfig()
-  return { ...DEFAULT_SETTINGS, ...config.settings }
+  const settings = { ...DEFAULT_SETTINGS, ...config.settings }
+  // A hand-edited value that is not text means automatic; text is checked by locateSftp, which refuses a bad folder
+  if (typeof settings.opensshDir !== 'string' || !settings.opensshDir.trim()) settings.opensshDir = null
+  return settings
 }
 
 export function setSettings(settings: AppSettings): void {

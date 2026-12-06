@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react'
 import { motion } from 'framer-motion'
-import { Monitor, AlertCircle, Loader2, Terminal } from 'lucide-react'
+import { Monitor, AlertCircle, Loader2, Terminal, Settings } from 'lucide-react'
+import { SettingsModal } from '../ui/SettingsModal'
 import { HostList } from './HostList'
 import { ConnectionForm } from './ConnectionForm'
 import { HostKeyDialog } from './HostKeyDialog'
@@ -15,6 +16,8 @@ interface Props {
   onConnect: (config: ConnectionConfig) => void
   onRespondHostKey: (accept: boolean) => void
   onClearError: () => void
+  /** Settings were saved: the sftp in use may have changed */
+  onSettingsSaved: () => void
 }
 
 export function ConnectionScreen({
@@ -25,10 +28,12 @@ export function ConnectionScreen({
   hostKeyPrompt,
   onConnect,
   onRespondHostKey,
-  onClearError
+  onClearError,
+  onSettingsSaved
 }: Props) {
   const [search, setSearch] = useState('')
   const [selectedHost, setSelectedHost] = useState<HostInfo | null>(null)
+  const [showSettings, setShowSettings] = useState(false)
 
   const filteredHosts = hosts.filter(h =>
     h.name.toLowerCase().includes(search.toLowerCase()) ||
@@ -48,11 +53,24 @@ export function ConnectionScreen({
             <Terminal className="h-8 w-8 text-primary" />
             <h1 className="text-3xl font-bold">SFTP GUI</h1>
           </div>
-          <p className="text-muted-foreground text-sm">
-            {sftpInfo?.found
-              ? `Using ${sftpInfo.path}`
-              : 'sftp.exe not found — install OpenSSH'}
-          </p>
+          <div className="flex items-center justify-center gap-2">
+            {sftpInfo && !sftpInfo.found ? (
+              <p className="text-sm text-red-400">{sftpInfo.error ?? 'sftp.exe not found: install OpenSSH'}</p>
+            ) : (
+              <p className="text-muted-foreground text-sm">
+                {sftpInfo?.found
+                  ? `Using ${sftpInfo.path}${sftpInfo.source === 'setting' ? ' (OpenSSH folder in Settings)' : ''}`
+                  : ''}
+              </p>
+            )}
+            <button
+              onClick={() => setShowSettings(true)}
+              title="Settings"
+              className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground transition-colors"
+            >
+              <Settings className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </div>
 
         {/* Error */}
@@ -105,6 +123,7 @@ export function ConnectionScreen({
           onConnect={onConnect}
         />
       </motion.div>
+      <SettingsModal open={showSettings} onClose={() => setShowSettings(false)} onSaved={onSettingsSaved} />
     </div>
   )
 }

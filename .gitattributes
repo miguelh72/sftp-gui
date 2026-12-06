@@ -1,2 +1,4 @@
 # Normalize line endings to LF on commit, checkout as OS-native
 * text=auto
+# pnpm applies patches to the package's LF sources: keep them LF on every checkout
+*.patch text eol=lf

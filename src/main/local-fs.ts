@@ -1,6 +1,6 @@
 import { readdir, stat, rm, unlink } from 'fs/promises'
 import { join } from 'path'
-import { execSync } from 'child_process'
+import { execFileSync } from 'child_process'
 
 export interface LocalFileEntry {
   name: string
@@ -72,9 +72,10 @@ export async function localExists(filePath: string): Promise<boolean> {
 
 export function listDrives(): string[] {
   try {
-    const result = execSync(
-      'powershell.exe -NoProfile -Command "[string]::Join(\',\',(Get-PSDrive -PSProvider FileSystem).Root)"',
-      { encoding: 'utf-8', timeout: 5000 }
+    const result = execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-Command', "[string]::Join(',',(Get-PSDrive -PSProvider FileSystem).Root)"],
+      { encoding: 'utf-8', timeout: 5000, windowsHide: true }
     )
     const drives = result.trim().split(',').filter(d => /^[A-Z]:\\$/i.test(d))
     return drives.length > 0 ? drives : ['C:\\']

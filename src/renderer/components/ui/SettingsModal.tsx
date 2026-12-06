@@ -6,26 +6,41 @@ import { api } from '../../lib/api'
 interface Props {
   open: boolean
   onClose: () => void
+  /** Called after the settings were saved */
+  onSaved?: () => void
 }
 
-export function SettingsModal({ open, onClose }: Props) {
+export function SettingsModal({ open, onClose, onSaved }: Props) {
   const [maxConcurrent, setMaxConcurrent] = useState(6)
   const [cancelCleanup, setCancelCleanup] = useState<'remove-partial' | 'remove-all'>('remove-partial')
+  const [opensshDir, setOpensshDir] = useState('')
   const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
     if (!open) return
+    setError(null)
     api.getSettings().then(s => {
       setMaxConcurrent(s.maxConcurrentTransfers)
       setCancelCleanup(s.cancelCleanup)
+      setOpensshDir(s.opensshDir ?? '')
     })
   }, [open])
 
   const handleSave = async () => {
     setSaving(true)
+    setError(null)
     try {
-      await api.setSettings({ maxConcurrentTransfers: maxConcurrent, cancelCleanup })
+      await api.setSettings({
+        maxConcurrentTransfers: maxConcurrent,
+        cancelCleanup,
+        opensshDir: opensshDir.trim() || null
+      })
+      onSaved?.()
       onClose()
+    } catch (err) {
+      // Electron prefixes errors thrown in the main process; show only what the main process said
+      setError(String(err).replace(/^Error: Error invoking remote method '[^']*': (Error: )?/, ''))
     } finally {
       setSaving(false)
     }
@@ -78,6 +93,29 @@ export function SettingsModal({ open, onClose }: Props) {
             When cancelling a folder transfer, keep already-completed files or remove everything
           </p>
         </div>
+
+        <div className="space-y-2">
+          <label className="text-sm text-muted-foreground">
+            OpenSSH folder
+          </label>
+          <input
+            type="text"
+            value={opensshDir}
+            placeholder="Automatic: the first sftp.exe in PATH"
+            spellCheck={false}
+            onChange={e => setOpensshDir(e.target.value)}
+            className="w-full rounded-lg border border-border bg-zinc-800 px-3 py-2 text-sm text-foreground placeholder:text-zinc-500 focus:outline-none focus:ring-1 focus:ring-primary"
+          />
+          <p className="text-xs text-zinc-500">
+            The folder whose sftp.exe SFTP GUI runs, e.g. C:\Program Files\Git\usr\bin for Git for Windows' OpenSSH. Empty means automatic. Applies from the next connection.
+          </p>
+        </div>
+
+        {error && (
+          <p className="rounded-lg bg-destructive/10 border border-destructive/20 px-3 py-2 text-xs text-red-400">
+            {error}
+          </p>
+        )}
 
         <div className="flex gap-3 justify-end pt-1">
           <button

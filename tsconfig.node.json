@@ -6,6 +6,7 @@
     "moduleResolution": "bundler",
     "target": "ESNext",
     "outDir": "./out",
+    "tsBuildInfoFile": "./node_modules/.cache/tsbuildinfo/tsconfig.node.tsbuildinfo",
     "lib": ["ESNext"],
     "types": ["node"]
   },

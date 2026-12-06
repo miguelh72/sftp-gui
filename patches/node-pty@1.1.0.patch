@@ -1,0 +1,217 @@
+diff --git a/binding.gyp b/binding.gyp
+index 5f63978b07ab50aaf7523219a2170ec737a6b5db..5f900055eabc0c9eb1fd80732aec72153dafac9b 100644
+--- a/binding.gyp
++++ b/binding.gyp
+@@ -16,13 +16,18 @@
+                 '/W3',
+                 '/w34244',
+                 '/w34267',
+-                '/ZH:SHA_256'
++                '/ZH:SHA_256',
++                # SFTP GUI patch: __FILE__ (assert in src/win/winpty.cc) relative to this package, not the build
++                # machine's path
++                '/d1trimfile:"<(module_root_dir)"'
+               ]
+             },
+             'VCLinkerTool': {
+               'AdditionalOptions': [
+                 '/DYNAMICBASE',
+-                '/guard:cf'
++                '/guard:cf',
++                # SFTP GUI patch: record only the .pdb's file name in the binary, not the build machine's path
++                '/PDBALTPATH:%_PDB%'
+               ]
+             }
+           },
+diff --git a/deps/winpty/src/winpty.gyp b/deps/winpty/src/winpty.gyp
+index 1ac5758bedd8cf54f32280dea4e4aeb5afdee30d..7367bbc4e7a2f6915f3367a18d936ce37df6921e 100644
+--- a/deps/winpty/src/winpty.gyp
++++ b/deps/winpty/src/winpty.gyp
+@@ -9,8 +9,11 @@
+     # can be configured by passing variables to make, e.g.:
+     #    make -j4 CXX=i686-w64-mingw32-g++ LDFLAGS="-static -static-libgcc -static-libstdc++"
+ 
++    # SFTP GUI patch: `.\` runs the scripts even where cmd does not search the current folder
++    # (NoDefaultCurrentDirectoryInExePath)
+     'variables': {
+-        'WINPTY_COMMIT_HASH%': '<!(cmd /c "cd shared && GetCommitHash.bat")',
++        'WINPTY_COMMIT_HASH%': '<!(cmd /c "cd shared && .\\GetCommitHash.bat")',
++        'WINPTY_SRC_DIR%': '<!(cmd /c "cd")',
+     },
+     'target_defaults' : {
+         'defines' : [
+@@ -22,8 +25,22 @@
+         'include_dirs': [
+             # Add the 'src/gen' directory to the include path and force gyp to
+             # run the script (re)generating the version header.
+-            '<!(cmd /c "cd shared && UpdateGenVersion.bat <(WINPTY_COMMIT_HASH)")',
+-        ]
++            '<!(cmd /c "cd shared && .\\UpdateGenVersion.bat <(WINPTY_COMMIT_HASH)")',
++        ],
++        # SFTP GUI patch: keep the build machine's paths out of the binaries: __FILE__ (winpty's asserts) relative
++        # to this folder, and only the .pdb's file name recorded
++        'msvs_settings': {
++            'VCCLCompilerTool': {
++                'AdditionalOptions': [
++                    '/d1trimfile:"<(WINPTY_SRC_DIR)"',
++                ]
++            },
++            'VCLinkerTool': {
++                'AdditionalOptions': [
++                    '/PDBALTPATH:%_PDB%',
++                ]
++            },
++        },
+     },
+     'targets' : [
+         {
+diff --git a/lib/utils.js b/lib/utils.js
+index af7918b6902a105a7c49813bc0bb4d687d87a7d4..e72843a60a227ea84124b6e74e103be8105fe10f 100644
+--- a/lib/utils.js
++++ b/lib/utils.js
+@@ -16,7 +16,11 @@ function assign(target) {
+ exports.assign = assign;
+ function loadNativeModule(name) {
+     // Check build, debug, and then prebuilds.
+-    var dirs = ['build/Release', 'build/Debug', "prebuilds/" + process.platform + "-" + process.arch];
++    // SFTP GUI patch: on Windows, load only a module built from this package's (patched) source. The shipped
++    // win32 prebuilds lack the ptyHandles mutex (microsoft/node-pty#922) and crash the app when ptys exit together.
++    var dirs = process.platform === 'win32'
++        ? ['build/Release', 'build/Debug']
++        : ['build/Release', 'build/Debug', "prebuilds/" + process.platform + "-" + process.arch];
+     // Check relative to the parent dir for unbundled and then the current dir for bundled
+     var relative = ['..', '.'];
+     var lastError;
+diff --git a/src/win/conpty.cc b/src/win/conpty.cc
+index 7b286d3d644c26141df516929703aa6e129df4b2..4a9b5ae401bcef77fbbe76912aec0d91cbd48998 100644
+--- a/src/win/conpty.cc
++++ b/src/win/conpty.cc
+@@ -14,6 +14,8 @@
+ #include <node_api.h>
+ #include <assert.h>
+ #include <Shlwapi.h> // PathCombine, PathIsRelative
++#include <atomic>
++#include <mutex>
+ #include <sstream>
+ #include <iostream>
+ #include <string>
+@@ -50,9 +52,12 @@ struct pty_baton {
+ };
+ 
+ static std::vector<std::unique_ptr<pty_baton>> ptyHandles;
+-static volatile LONG ptyCounter;
++static std::mutex g_ptyHandlesMutex;
++static std::atomic<int> ptyCounter{0};
+ 
+-static pty_baton* get_pty_baton(int id) {
++// The leading scoped-lock parameter encodes the precondition that the caller
++// holds g_ptyHandlesMutex.
++static pty_baton* get_pty_baton(const std::lock_guard<std::mutex>&, int id) {
+   auto it = std::find_if(ptyHandles.begin(), ptyHandles.end(), [id](const auto& ptyHandle) {
+     return ptyHandle->id == id;
+   });
+@@ -62,17 +67,6 @@ static pty_baton* get_pty_baton(int id) {
+   return nullptr;
+ }
+ 
+-static bool remove_pty_baton(int id) {
+-  auto it = std::remove_if(ptyHandles.begin(), ptyHandles.end(), [id](const auto& ptyHandle) {
+-    return ptyHandle->id == id;
+-  });
+-  if (it != ptyHandles.end()) {
+-    ptyHandles.erase(it);
+-    return true;
+-  }
+-  return false;
+-}
+-
+ struct ExitEvent {
+   int exit_code = 0;
+ };
+@@ -99,11 +93,16 @@ void SetupExitCallback(Napi::Env env, Napi::Function cb, pty_baton* baton) {
+     ExitEvent *exit_event = new ExitEvent;
+     // Wait for process to complete.
+     WaitForSingleObject(baton->hShell, INFINITE);
+-    // Get process exit code.
+-    GetExitCodeProcess(baton->hShell, (LPDWORD)(&exit_event->exit_code));
+-    // Clean up handles
+-    CloseHandle(baton->hShell);
+-    assert(remove_pty_baton(baton->id));
++    {
++      std::lock_guard<std::mutex> lock(g_ptyHandlesMutex);
++      GetExitCodeProcess(baton->hShell, (LPDWORD)(&exit_event->exit_code));
++      CloseHandle(baton->hShell);
++      const int id = baton->id;
++      // upstream: std::erase_if (C++20); the same with erase/remove_if
++      ptyHandles.erase(std::remove_if(ptyHandles.begin(), ptyHandles.end(), [id](const auto& ptyHandle) {
++        return ptyHandle->id == id;
++      }), ptyHandles.end());
++    }
+ 
+     auto status = tsfn.BlockingCall(exit_event, callback); // In main thread
+     switch (status) {
+@@ -299,10 +298,13 @@ static Napi::Value PtyStartProcess(const Napi::CallbackInfo& info) {
+ 
+   if (SUCCEEDED(hr)) {
+     // We were able to instantiate a conpty
+-    const int ptyId = InterlockedIncrement(&ptyCounter);
++    const int ptyId = ++ptyCounter;
+     marshal.Set("pty", Napi::Number::New(env, ptyId));
+-    ptyHandles.emplace_back(
+-        std::make_unique<pty_baton>(ptyId, hIn, hOut, hpc));
++    {
++      std::lock_guard<std::mutex> lock(g_ptyHandlesMutex);
++      ptyHandles.emplace_back(
++          std::make_unique<pty_baton>(ptyId, hIn, hOut, hpc));
++    }
+   } else {
+     throw Napi::Error::New(env, "Cannot launch conpty");
+   }
+@@ -350,10 +352,13 @@ static Napi::Value PtyConnect(const Napi::CallbackInfo& info) {
+   const bool useConptyDll = info[4].As<Napi::Boolean>().Value();
+   Napi::Function exitCallback = info[5].As<Napi::Function>();
+ 
+-  // Fetch pty handle from ID and start process
+-  pty_baton* handle = get_pty_baton(id);
+-  if (!handle) {
+-    throw Napi::Error::New(env, "Invalid pty handle");
++  pty_baton* handle;
++  {
++    std::lock_guard<std::mutex> lock(g_ptyHandlesMutex);
++    handle = get_pty_baton(lock, id);
++    if (!handle) {
++      throw Napi::Error::New(env, "Invalid pty handle");
++    }
+   }
+ 
+   // Prepare command line
+@@ -472,7 +477,8 @@ static Napi::Value PtyResize(const Napi::CallbackInfo& info) {
+   SHORT rows = static_cast<SHORT>(info[2].As<Napi::Number>().Uint32Value());
+   const bool useConptyDll = info[3].As<Napi::Boolean>().Value();
+ 
+-  const pty_baton* handle = get_pty_baton(id);
++  std::lock_guard<std::mutex> lock(g_ptyHandlesMutex);
++  const pty_baton* handle = get_pty_baton(lock, id);
+ 
+   if (handle != nullptr) {
+     HANDLE hLibrary = LoadConptyDll(info, useConptyDll);
+@@ -513,7 +519,8 @@ static Napi::Value PtyClear(const Napi::CallbackInfo& info) {
+     return env.Undefined();
+   }
+ 
+-  const pty_baton* handle = get_pty_baton(id);
++  std::lock_guard<std::mutex> lock(g_ptyHandlesMutex);
++  const pty_baton* handle = get_pty_baton(lock, id);
+ 
+   if (handle != nullptr) {
+     HANDLE hLibrary = LoadConptyDll(info, useConptyDll);
+@@ -544,7 +551,8 @@ static Napi::Value PtyKill(const Napi::CallbackInfo& info) {
+   int id = info[0].As<Napi::Number>().Int32Value();
+   const bool useConptyDll = info[1].As<Napi::Boolean>().Value();
+ 
+-  const pty_baton* handle = get_pty_baton(id);
++  std::lock_guard<std::mutex> lock(g_ptyHandlesMutex);
++  const pty_baton* handle = get_pty_baton(lock, id);
+ 
+   if (handle != nullptr) {
+     HANDLE hLibrary = LoadConptyDll(info, useConptyDll);

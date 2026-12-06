@@ -58,10 +58,15 @@ export interface TransferProgress {
 export interface SftpInfo {
   found: boolean
   path: string | null
-  version: string | null
+  /** setting: the OpenSSH folder chosen in Settings; path / install-folder: found automatically */
+  source: 'setting' | 'path' | 'install-folder' | null
+  /** Why no sftp can be used, e.g. an OpenSSH folder in Settings without sftp.exe */
+  error: string | null
 }
 
 export interface AppSettings {
   maxConcurrentTransfers: number
   cancelCleanup: 'remove-partial' | 'remove-all'
+  /** null = automatic */
+  opensshDir: string | null
 }

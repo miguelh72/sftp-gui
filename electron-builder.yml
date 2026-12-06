@@ -1,13 +1,25 @@
 appId: com.sftp-gui.app
 productName: SFTP GUI
 electronDist: node_modules/electron/dist
+# node-pty is patched (patches/node-pty@1.1.0.patch) and built from that source by `postinstall`
+# (scripts/build-native.mjs): packaging copies that build and never rebuilds or fetches native modules
+npmRebuild: false
 directories:
   buildResources: build
   output: dist
 files:
   - out/**/*
+  - "!out/**/*.tsbuildinfo"
   - "!node_modules/**/*"
-  - node_modules/node-pty/**/*
+  # node-pty: only what it loads at run time. Not its sources, build intermediates (.iobj, .ipdb, .pdb, .tlog,
+  # .vcxproj, obj/) or the unpatched prebuilds, which are never loaded (the patched lib/utils.js loads build/Release)
+  - node_modules/node-pty/package.json
+  - node_modules/node-pty/LICENSE
+  - node_modules/node-pty/lib/**/*.js
+  - "!node_modules/node-pty/lib/**/*.test.js"
+  - node_modules/node-pty/build/Release/*.node
+  - node_modules/node-pty/build/Release/winpty.dll
+  - node_modules/node-pty/build/Release/winpty-agent.exe
 asarUnpack:
   - "out/main/**/*"
   - node_modules/node-pty/**/*

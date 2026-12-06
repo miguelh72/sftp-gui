@@ -2,7 +2,7 @@ import { ipcMain, BrowserWindow, dialog } from 'electron'
 import { homedir } from 'os'
 import { SftpSession } from './sftp/session'
 import { getAllHosts } from './sftp/ssh-config-reader'
-import { findSftpBinary, getSftpVersion } from './sftp/binary-finder'
+import { locateSftp, checkOpenSshFolder } from './sftp/binary-finder'
 import { loadConfig, setRememberedUser, getRememberedUser, getSettings, setSettings } from './config-store'
 import { listLocalDirectory, listDrives, deleteLocalEntry, findLocalFiles, localExists } from './local-fs'
 import { join } from 'path'
@@ -52,6 +52,19 @@ function sendToRenderer(channel: string, ...args: unknown[]): void {
   getWindow()?.webContents.send(channel, ...args)
 }
 
+/**
+ * Ends the connection: the transfer sessions one at a time, then the browsing session, each after the previous
+ * one's process has exited (ptys exiting together can crash node-pty on Windows; see TransferManager.closeInTurn).
+ */
+async function endConnection(): Promise<void> {
+  const tm = transferManager
+  const s = session
+  transferManager = null
+  session = null
+  if (tm) await tm.destroy()
+  if (s) await s.close()
+}
+
 export function registerIpcHandlers(): void {
   // --- Connection ---
 
@@ -60,10 +73,12 @@ export function registerIpcHandlers(): void {
   })
 
   ipcMain.handle('get-sftp-info', () => {
-    const binary = findSftpBinary()
-    if (!binary) return { found: false, path: null, version: null }
-    const version = getSftpVersion(binary)
-    return { found: true, path: binary, version }
+    try {
+      const location = locateSftp(getSettings().opensshDir)
+      return { found: true, path: location.path, source: location.source, error: null }
+    } catch (err) {
+      return { found: false, path: null, source: null, error: err instanceof Error ? err.message : String(err) }
+    }
   })
 
   ipcMain.handle('get-remembered-user', (_e, host: unknown) => {
@@ -73,30 +88,34 @@ export function registerIpcHandlers(): void {
   ipcMain.handle('connect', async (_e, rawConfig: unknown) => {
     const config = parseOrThrow(connectionConfigSchema, rawConfig)
 
-    if (session?.isConnected) {
-      session.disconnect()
-    }
+    // An OpenSSH folder set in Settings that cannot be used is an error here, never a silent fallback
+    const sftpPath = locateSftp(getSettings().opensshDir).path
 
-    session = new SftpSession()
+    await endConnection()
 
-    session.on('host-key-prompt', (prompt: string) => {
+    const current = new SftpSession(sftpPath)
+    session = current
+
+    current.on('host-key-prompt', (prompt: string) => {
       sendToRenderer('host-key-prompt', prompt)
     })
 
-    session.on('disconnected', (code: number) => {
+    current.on('disconnected', (code: number) => {
       sendToRenderer('disconnected', code)
+      // Only when this is still the app's session: an ended one must not clear its successor
+      if (session !== current) return
       session = null
-      if (transferManager) {
-        transferManager.destroy()
-        transferManager = null
-      }
+      const tm = transferManager
+      transferManager = null
+      void tm?.destroy()
     })
 
-    await session.connect(config)
+    await current.connect(config)
+    if (session !== current) throw new Error('Connection replaced')
     setRememberedUser(config.host, config.username)
 
     const settings = getSettings()
-    transferManager = new TransferManager(session, config, settings.maxConcurrentTransfers, settings.cancelCleanup)
+    transferManager = new TransferManager(current, config, settings.maxConcurrentTransfers, settings.cancelCleanup)
 
     const progressEvents = ['queued', 'started', 'progress', 'completed', 'failed', 'cancelled'] as const
     for (const event of progressEvents) {
@@ -109,7 +128,7 @@ export function registerIpcHandlers(): void {
       sendToRenderer('transfer-session-info', info)
     })
 
-    const cwd = await session.pwd()
+    const cwd = await current.pwd()
     return { connected: true, cwd }
   })
 
@@ -118,13 +137,8 @@ export function registerIpcHandlers(): void {
     session?.respondToHostKey(accept)
   })
 
-  ipcMain.handle('disconnect', () => {
-    session?.disconnect()
-    session = null
-    if (transferManager) {
-      transferManager.destroy()
-      transferManager = null
-    }
+  ipcMain.handle('disconnect', async () => {
+    await endConnection()
   })
 
   // --- Remote FS ---
@@ -311,6 +325,10 @@ export function registerIpcHandlers(): void {
 
   ipcMain.handle('set-settings', (_e, rawSettings: unknown) => {
     const settings = parseOrThrow(appSettingsSchema, rawSettings)
+    if (settings.opensshDir) {
+      const problem = checkOpenSshFolder(settings.opensshDir)
+      if (problem) throw new Error(problem)
+    }
     setSettings(settings)
     if (transferManager) {
       transferManager.setMaxConcurrent(settings.maxConcurrentTransfers)

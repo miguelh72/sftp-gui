@@ -19,6 +19,10 @@ export function useSftp() {
   const pollingRef = useRef(false)
   const intentionalDisconnectRef = useRef(false)
 
+  const refreshSftpInfo = useCallback(() => {
+    api.getSftpInfo().then(setSftpInfo)
+  }, [])
+
   useEffect(() => {
     api.getHosts().then(setHosts)
     api.getSftpInfo().then(setSftpInfo)
@@ -158,6 +162,7 @@ export function useSftp() {
     hostKeyPrompt,
     hosts,
     sftpInfo,
+    refreshSftpInfo,
     connect,
     respondHostKey,
     disconnect,

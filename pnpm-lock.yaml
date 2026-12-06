@@ -7,6 +7,11 @@ settings:
 overrides:
   node-gyp: 12.2.0
 
+patchedDependencies:
+  node-pty@1.1.0:
+    hash: 90d087603d7dcc4b87edf9d994c322b27a61cc8008279815481a07357a1dd027
+    path: patches/node-pty@1.1.0.patch
+
 importers:
 
   .:
@@ -19,7 +24,7 @@ importers:
         version: 0.575.0(react@19.2.4)
       node-pty:
         specifier: 1.1.0
-        version: 1.1.0
+        version: 1.1.0(patch_hash=90d087603d7dcc4b87edf9d994c322b27a61cc8008279815481a07357a1dd027)
       react:
         specifier: 19.2.4
         version: 19.2.4
@@ -3689,7 +3694,7 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  node-pty@1.1.0:
+  node-pty@1.1.0(patch_hash=90d087603d7dcc4b87edf9d994c322b27a61cc8008279815481a07357a1dd027):
     dependencies:
       node-addon-api: 7.1.1
 

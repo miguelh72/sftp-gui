@@ -4,6 +4,12 @@ import { registerIpcHandlers } from './ipc-handlers'
 import { getWindowState, setWindowState } from './config-store'
 import { stopAgent } from './sftp/agent'
 
+// One data folder for everything SFTP GUI keeps (config.json, the agent's socket, Chromium's own files):
+// %APPDATA%\sftp-gui, where config.json has always lived, whatever the product name. `--user-data-dir` moves it all.
+if (!app.commandLine.hasSwitch('user-data-dir')) {
+  app.setPath('userData', join(app.getPath('appData'), 'sftp-gui'))
+}
+
 let mainWindow: BrowserWindow | null = null
 
 function createWindow(): void {

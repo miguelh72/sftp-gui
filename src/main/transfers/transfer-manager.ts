@@ -100,6 +100,12 @@ export class TransferManager extends EventEmitter {
   private fileQueue: FileWork[] = []
   private transfers = new Map<string, TransferMeta>()
   private destroying = false
+  /** Sessions being created by processNext, counted against maxConcurrent before their connect is awaited */
+  private connectingSessions = 0
+  /** Sessions are ended one after another: see closeInTurn */
+  private closing: Promise<void> = Promise.resolve()
+  /** Transfers whose cancel() has started but not yet set their status to cancelled */
+  private cancelling = new Set<string>()
 
   constructor(mainSession: SftpSession, connectionConfig: ConnectionConfig, maxConcurrent: number, cancelCleanup: 'remove-partial' | 'remove-all' = 'remove-partial') {
     super()
@@ -282,6 +288,9 @@ export class TransferManager extends EventEmitter {
     const meta = this.transfers.get(id)
     if (!meta) return
 
+    // From here on, processNext drops this transfer's work, including work whose session is still signing in
+    this.cancelling.add(id)
+
     // Remove pending work items for this transfer
     this.fileQueue = this.fileQueue.filter(w => w.transferId !== id)
 
@@ -295,24 +304,15 @@ export class TransferManager extends EventEmitter {
       }
     }
 
+    // Kill the sessions, one at a time — don't return them to the pool
+    const killed: SftpSession[] = []
     for (const sessionId of sessionsToKill) {
-      const active = this.activeSessions.get(sessionId)!
+      killed.push(this.activeSessions.get(sessionId)!.session)
       this.activeSessions.delete(sessionId)
-
-      // Kill the session — don't return to pool
-      try {
-        active.session.kill()
-      } catch {
-        // Best-effort
-      }
     }
-
-    // Wait for killed PTY processes to fully terminate and release file handles
-    // before attempting to delete partial files. kill() signals the process but
-    // doesn't wait for exit — without this delay, cleanup races with in-flight I/O.
-    if (sessionsToKill.length > 0) {
-      await new Promise(resolve => setTimeout(resolve, 500))
-    }
+    // closeInTurn resolves once each killed sftp has exited, so its file handles are released before cleanup
+    // (deleteWithRetry still retries once for a handle the file system releases late)
+    await this.closeInTurn(killed)
 
     // Clean up based on cancel cleanup mode
     if (!meta.item.isFolder || this.cancelCleanup === 'remove-all') {
@@ -324,6 +324,7 @@ export class TransferManager extends EventEmitter {
     }
 
     meta.item.status = 'cancelled'
+    this.cancelling.delete(id) // the status now says it
     this.emit('cancelled', meta.item.toJSON())
     this.emitSessionInfo()
 
@@ -380,11 +381,12 @@ export class TransferManager extends EventEmitter {
   setMaxConcurrent(n: number): void {
     this.maxConcurrent = n
 
-    // Trim excess idle sessions
+    // Trim excess idle sessions, ended one at a time
+    const excess: SftpSession[] = []
     while (this.sessionPool.length > 0 && this.sessionPool.length + this.activeSessions.size > n) {
-      const session = this.sessionPool.pop()!
-      session.disconnect()
+      excess.push(this.sessionPool.pop()!)
     }
+    void this.closeInTurn(excess)
 
     this.emitSessionInfo()
 
@@ -392,34 +394,49 @@ export class TransferManager extends EventEmitter {
     this.processNext()
   }
 
+  /**
+   * Ends sessions one at a time, each after the previous one's process has exited, never several together:
+   * node-pty 1.1.0 on Windows can crash the app when ptys start and exit at once (see `patches/`). Sessions handed
+   * over while a previous call is still closing wait their turn.
+   */
+  private closeInTurn(sessions: SftpSession[]): Promise<void> {
+    this.closing = this.closing.then(async () => {
+      for (const session of sessions) {
+        try {
+          await session.close()
+        } catch {
+          // best-effort
+        }
+      }
+    })
+    return this.closing
+  }
+
   getSessionInfo(): { active: number; max: number } {
     return { active: this.activeSessions.size, max: this.maxConcurrent }
   }
 
+  /** Ends every transfer session, one at a time; resolves when all have exited. */
   async destroy(): Promise<void> {
     this.destroying = true
     this.fileQueue = []
 
-    // Kill all active sessions
-    for (const [, active] of this.activeSessions) {
-      try { active.session.kill() } catch { /* best-effort */ }
-    }
+    const sessions = [...[...this.activeSessions.values()].map((a) => a.session), ...this.sessionPool]
     this.activeSessions.clear()
-
-    // Disconnect pooled sessions
-    for (const session of this.sessionPool) {
-      try { session.disconnect() } catch { /* best-effort */ }
-    }
     this.sessionPool = []
+    await this.closeInTurn(sessions)
   }
 
   private async processNext(): Promise<void> {
     if (this.destroying) return
 
-    while (this.activeSessions.size < this.maxConcurrent && this.fileQueue.length > 0) {
+    // A slot is reserved (connectingSessions) before the connect is awaited: concurrent calls never start more
+    // sessions than maxConcurrent, so finished sessions go back to the pool instead of being thrown away
+    while (this.activeSessions.size + this.connectingSessions < this.maxConcurrent && this.fileQueue.length > 0) {
       const work = this.fileQueue.shift()!
       const meta = this.transfers.get(work.transferId)
-      if (!meta || meta.item.status === 'cancelled') continue
+      const isCancelled = (): boolean => meta!.item.status === 'cancelled' || this.cancelling.has(work.transferId)
+      if (!meta || isCancelled()) continue
 
       // Mark the parent transfer as active
       if (meta.item.status === 'queued') {
@@ -428,15 +445,30 @@ export class TransferManager extends EventEmitter {
       }
 
       let session: SftpSession
+      this.connectingSessions++
       try {
         session = await this.getOrCreateSession()
       } catch (err) {
+        if (this.destroying || isCancelled()) continue
         // Can't get a session — fail this work item's parent transfer
         meta.item.status = 'failed'
         meta.item.error = `Session creation failed: ${err}`
         this.emit('failed', meta.item.toJSON())
         // Remove remaining work for this transfer
         this.fileQueue = this.fileQueue.filter(w => w.transferId !== work.transferId)
+        continue
+      } finally {
+        // the reserved slot is released on every path, before anything else can run
+        this.connectingSessions--
+      }
+
+      if (this.destroying) {
+        void this.closeInTurn([session])
+        return
+      }
+      // Cancelled while this session was signing in: the work is dropped and the session kept for later work
+      if (isCancelled()) {
+        this.returnSession(session)
         continue
       }
 
@@ -519,7 +551,7 @@ export class TransferManager extends EventEmitter {
         if (!fileErrored && session.isConnected && !this.destroying) {
           this.returnSession(session)
         } else if (!this.destroying) {
-          try { session.disconnect() } catch { /* best-effort */ }
+          void this.closeInTurn([session])
         }
         this.emitSessionInfo()
       }
@@ -536,22 +568,22 @@ export class TransferManager extends EventEmitter {
       // Session died — discard and try next
     }
 
-    // Create a new session
-    const session = new SftpSession()
+    // Create a new session, with the same sftp as the browsing one
+    const session = new SftpSession(this.mainSession.sftpPath)
     await session.connect(this.connectionConfig)
     return session
   }
 
   private returnSession(session: SftpSession): void {
     if (this.destroying) {
-      try { session.disconnect() } catch { /* best-effort */ }
+      void this.closeInTurn([session])
       return
     }
 
     // Only keep up to maxConcurrent sessions in pool
-    const totalSessions = this.sessionPool.length + this.activeSessions.size
+    const totalSessions = this.sessionPool.length + this.activeSessions.size + this.connectingSessions
     if (totalSessions >= this.maxConcurrent) {
-      try { session.disconnect() } catch { /* best-effort */ }
+      void this.closeInTurn([session])
       return
     }
 

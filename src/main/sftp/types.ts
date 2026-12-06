@@ -10,6 +10,9 @@ export interface RemoteFileEntry {
 
 export type { ConnectionConfig } from '../schemas'
 
+/** Where the sftp in use came from: the OpenSSH folder in Settings, or found automatically */
+export type SftpSource = 'setting' | 'path' | 'install-folder'
+
 export interface HostInfo {
   name: string
   hostname: string

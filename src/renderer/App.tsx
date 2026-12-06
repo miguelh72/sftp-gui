@@ -364,6 +364,7 @@ export default function App() {
           onConnect={sftp.connect}
           onRespondHostKey={sftp.respondHostKey}
           onClearError={() => {}}
+          onSettingsSaved={sftp.refreshSftpInfo}
         />
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
       </>

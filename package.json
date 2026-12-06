@@ -5,9 +5,10 @@
   "main": "./out/main/index.js",
   "scripts": {
     "dev": "electron-vite dev",
-    "build": "electron-vite build",
+    "build": "node scripts/repo-env.mjs electron-vite build",
     "preview": "electron-vite preview",
-    "package": "electron-builder --config electron-builder.yml && powershell -Command \"Compress-Archive -Force -Path dist\\win-unpacked\\* -DestinationPath dist\\sftp-gui-portable.zip\"",
+    "postinstall": "node scripts/build-native.mjs && node scripts/repo-env.mjs node node_modules/electron/install.js",
+    "package": "node scripts/repo-env.mjs electron-vite build && node scripts/repo-env.mjs electron-builder --config electron-builder.yml && node scripts/repo-env.mjs powershell -NoProfile -Command Compress-Archive -Force -Path dist\\win-unpacked\\* -DestinationPath dist\\sftp-gui-portable.zip",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json"
   },
   "keywords": [
@@ -26,12 +27,18 @@
   },
   "pnpm": {
     "onlyBuiltDependencies": [
-      "electron",
       "electron-winstaller",
       "esbuild"
     ],
+    "ignoredBuiltDependencies": [
+      "electron",
+      "node-pty"
+    ],
     "overrides": {
       "node-gyp": "12.2.0"
+    },
+    "patchedDependencies": {
+      "node-pty@1.1.0": "patches/node-pty@1.1.0.patch"
     }
   },
   "dependencies": {

@@ -1,12 +1,17 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { ConnectionConfig, HostInfo, RemoteFileEntry, TransferProgress } from '../main/sftp/types'
+import type { ConnectionConfig, HostInfo, RemoteFileEntry, TransferProgress, SftpSource } from '../main/sftp/types'
 import type { LocalFileEntry } from '../main/local-fs'
+import type { AppSettings } from '../main/schemas'
 
 const api = {
   // Connection
   getHosts: (): Promise<HostInfo[]> => ipcRenderer.invoke('get-hosts'),
-  getSftpInfo: (): Promise<{ found: boolean; path: string | null; version: string | null }> =>
-    ipcRenderer.invoke('get-sftp-info'),
+  getSftpInfo: (): Promise<{
+    found: boolean
+    path: string | null
+    source: SftpSource | null
+    error: string | null
+  }> => ipcRenderer.invoke('get-sftp-info'),
   getRememberedUser: (host: string): Promise<string | undefined> =>
     ipcRenderer.invoke('get-remembered-user', host),
   connect: (config: ConnectionConfig): Promise<{ connected: boolean; cwd: string }> =>
@@ -48,9 +53,8 @@ const api = {
     ipcRenderer.invoke('save-error-log', content),
 
   // Settings
-  getSettings: (): Promise<{ maxConcurrentTransfers: number; cancelCleanup: 'remove-partial' | 'remove-all' }> => ipcRenderer.invoke('get-settings'),
-  setSettings: (settings: { maxConcurrentTransfers: number; cancelCleanup: 'remove-partial' | 'remove-all' }): Promise<{ maxConcurrentTransfers: number; cancelCleanup: 'remove-partial' | 'remove-all' }> =>
-    ipcRenderer.invoke('set-settings', settings),
+  getSettings: (): Promise<AppSettings> => ipcRenderer.invoke('get-settings'),
+  setSettings: (settings: AppSettings): Promise<AppSettings> => ipcRenderer.invoke('set-settings', settings),
 
   // Events from main
   onHostKeyPrompt: (cb: (prompt: string) => void) => {
