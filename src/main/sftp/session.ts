@@ -350,7 +350,7 @@ export class SftpSession extends EventEmitter {
 
   async listDirectory(remotePath: string): Promise<RemoteFileEntry[]> {
     const output = await this.execute(`ls -la ${this.escapePath(remotePath)}`)
-    return parseLsOutput(output)
+    return parseLsOutput(output, remotePath)
   }
 
   async listDirectoryRecursive(remotePath: string, prefix: string): Promise<string[]> {

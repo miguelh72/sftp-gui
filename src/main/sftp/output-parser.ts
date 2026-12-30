@@ -5,8 +5,16 @@ import type { RemoteFileEntry, TransferProgress } from './types'
  * Expected format per line:
  *   -rw-r--r--    1 user     group        1234 Jan  1 12:00 filename
  *   drwxr-xr-x    2 user     group        4096 Jan  1 12:00 dirname
+ *
+ * With a server that can name users and groups by id (OpenSSH 9.1 and later), sftp writes the lines itself: `?` for
+ * the link count, and the path as it was asked for before each name, without the quotes and escapes of the command:
+ *   drwxr-xr-x    ? user     group        4096 Jan  1 12:00 /listed/dir/dirname
+ *
+ * `directory` is the path that was listed. Entries always have bare names: callers join them to the path, and
+ * recursive delete walks them, so an entry whose own name would still hold a `/` is left out.
  */
-export function parseLsOutput(raw: string): RemoteFileEntry[] {
+export function parseLsOutput(raw: string, directory: string): RemoteFileEntry[] {
+  const prefix = directory.endsWith('/') ? directory : directory + '/'
   const entries: RemoteFileEntry[] = []
   const lines = raw.split('\n')
 
@@ -16,14 +24,20 @@ export function parseLsOutput(raw: string): RemoteFileEntry[] {
 
     // Match ls -la output format
     const match = trimmed.match(
-      /^([drwxlsStT\-@+.*]{10,})\s+(\d+)\s+(\S+)\s+(\S+)\s+(\d+)\s+(\w{3}\s+\d{1,2}\s+[\d:]+)\s+(.+)$/
+      /^([drwxlsStT\-@+.*]{10,})\s+(\d+|\?)\s+(\S+)\s+(\S+)\s+(\d+)\s+(\w{3}\s+\d{1,2}\s+[\d:]+)\s+(.+)$/
     )
     if (!match) continue
 
-    const [, permissions, , owner, group, sizeStr, modified, name] = match
+    const [, permissions, , owner, group, sizeStr, modified, printed] = match
+    const name = printed.startsWith(prefix) ? printed.slice(prefix.length) : printed
 
     // Skip . and ..
-    if (name === '.' || name === '..') continue
+    if (name === '' || name === '.' || name === '..') continue
+
+    // Only a symlink's target may hold a slash: anything else is not an entry of this directory (a single file listed
+    // by its path prints that path)
+    const ownName = permissions.startsWith('l') ? name.split(' -> ')[0] : name
+    if (ownName.includes('/')) continue
 
     entries.push({
       name,

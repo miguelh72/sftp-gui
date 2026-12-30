@@ -21,6 +21,10 @@ Lightweight Electron + React app that wraps the system's `sftp.exe` binary direc
 3. Follow with sentinel: `!echo __DONE_<uuid>__`
 4. Buffer output until sentinel appears, then parse
 
+**Listings** (`parseLsOutput`) come in two forms. When the server can name users and groups by id (OpenSSH 9.1 and later), sftp writes each `ls -la` line itself, with `?` for the link count and the listed path, unescaped, before every name; otherwise it prints the server's own lines, with a number and bare names.
+- ⚠️ An entry's name must never hold a `/`, nor be `.` or `..`: `rmdir` deletes recursively by joining names to the path, so `/dir/..` taken for a folder would walk out of it. The parser strips the listed path and drops what still holds a slash.
+- To see the second form without a host: Git for Windows' `sftp -b <commands> -D /usr/lib/ssh/sftp-server.exe` (local, no ssh).
+
 **Auth:** Key-based only. The app never types a password or passphrase: a prompt reaching the pty is detected and rejected with an error that says what happened. A key without a passphrase is read by sftp directly. A key with one is unlocked by `src/main/sftp/agent.ts`, only when the sftp in use is an MSYS2/Cygwin build (Git for Windows' among them: `msys-2.0.dll` or `cygwin1.dll` beside it), with the `ssh`, `ssh-keygen`, `ssh-agent` and `ssh-add` from the same folder:
 0. A key chosen on the connection screen (`identityFile`) is passed as `-i <key> -o IdentitiesOnly=yes` (`ssh-tools.ts` `sshOptions`, with `-o RemoteCommand=none -o RequestTTY=no` for every sftp). ⚠️ That puts the key first but does not make it the only one: ssh still offers the Host block's `IdentityFile`s after it, and no option removes them (`-o IdentityFile=none` only adds an entry named "none"); only editing `~/.ssh/config`, which the app never does, or replacing it with `-F` and a generated config, would. So the offered list is always read back from `ssh -G` with the same options.
 1. `ssh -G <sshOptions> user@<target>` (prints the configuration, makes no connection; `<target>` is what sftp gets, a `~/.ssh/config` alias included, and a port only when sftp gets one) lists the identity files that will be offered, in order (a chosen key first), `~/.ssh/config` included, unexpanded. With `IdentityFile` set for the host, no default key is listed (with or without `IdentitiesOnly`), so a default key without a passphrase does not stop the unlock. `~` becomes `HOME`, else the Windows profile (Git for Windows' MSYS home); `${VAR}` and the tokens `%% %d %h %n %p %r %u %l %L` are expanded (`%h`, `%r`, `%p` from `ssh -G`'s own `hostname`, `user`, `port`). A file with any other token is skipped and named in the note.
@@ -177,6 +181,7 @@ pnpm dev        # Start in development mode with hot-reload
 pnpm build      # Build for production
 pnpm package    # Build, then package the portable app (outputs to dist/)
 pnpm typecheck  # Type-check without emitting
+pnpm test       # Parser tests: Node's own test runner, no dependency, no network (Node 22.18 or later reads the .ts files)
 ```
 
 ## Keyboard Shortcuts (in file browser)

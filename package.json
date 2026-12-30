@@ -1,6 +1,6 @@
 {
   "name": "sftp-gui",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "SFTP GUI that wraps the system's OpenSSH sftp binary",
   "main": "./out/main/index.js",
   "scripts": {
@@ -9,7 +9,8 @@
     "preview": "electron-vite preview",
     "postinstall": "node scripts/build-native.mjs && node scripts/repo-env.mjs node node_modules/electron/install.js",
     "package": "node scripts/repo-env.mjs electron-vite build && node scripts/repo-env.mjs electron-builder --config electron-builder.yml && node scripts/repo-env.mjs powershell -NoProfile -Command Compress-Archive -Force -Path dist\\win-unpacked\\* -DestinationPath dist\\sftp-gui-portable.zip",
-    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json"
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "test": "node --test test/"
   },
   "keywords": [
     "sftp",
